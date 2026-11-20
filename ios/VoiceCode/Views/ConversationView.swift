@@ -555,6 +555,9 @@ struct ConversationView: View {
 
                     // Kill session button
                     Button(action: {
+                        // ⌘K is also the Command Palette menu item. Whichever of the
+                        // two lines appears after a ⌘K is the one that won.
+                        LogManager.shared.log("Toolbar: Cancel Prompt fired (⌘K or a click) for session \(session.id.uuidString.lowercased()); showing the confirmation", category: "ConversationView")
                         showingKillConfirmation = true
                     }) {
                         Image(systemName: "xmark.circle.fill")

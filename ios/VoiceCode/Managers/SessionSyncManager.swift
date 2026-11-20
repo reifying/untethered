@@ -637,6 +637,7 @@ class SessionSyncManager {
             // the user opened the session.
             var newRows = 0
             var newAssistantTexts: [String] = []
+            var speech = ReplySpeechTally()
             for wireMessage in payload.messages {
                 let inserted = self.upsertMessage(wireMessage, session: session, in: backgroundContext)
                 if inserted {
@@ -645,13 +646,26 @@ class SessionSyncManager {
                     // the (sessionId, seq) idempotency — e.g. a duplicate
                     // turn_complete fan-out re-inserting after a cache prune
                     // (tmux-untethered-icf).
-                    if wireMessage.role == "assistant"
-                        && liveFromSeq > 0
-                        && wireMessage.seq >= liveFromSeq
-                        && self.claimUnspokenMessage(sessionId: wireMessage.sessionId, uuid: wireMessage.uuid) {
-                        newAssistantTexts.append(wireMessage.text)
+                    // Same tests in the same order as before; the tally only
+                    // records which one turned a reply away.
+                    if wireMessage.role == "assistant" {
+                        if liveFromSeq <= 0 {
+                            speech.boundaryNotSet += 1
+                        } else if wireMessage.seq < liveFromSeq {
+                            speech.belowBoundary += 1
+                        } else if self.claimUnspokenMessage(sessionId: wireMessage.sessionId, uuid: wireMessage.uuid) {
+                            newAssistantTexts.append(wireMessage.text)
+                            speech.eligible += 1
+                        } else {
+                            speech.alreadyAnnounced += 1
+                        }
                     }
                 }
+            }
+            if let note = speech.note(sessionId: payload.sessionId, boundary: liveFromSeq,
+                                      boundaryName: "liveFromSeq",
+                                      detail: "next_seq=\(payload.nextSeq) active=\(ActiveSessionManager.shared.isActive(sessionUUID))") {
+                LogManager.shared.log(note, category: "SessionSync")
             }
 
             // Preview reflects the newest message the client has actually
@@ -760,8 +774,14 @@ class SessionSyncManager {
                         // switched sessions during the async gap. Speaking
                         // against a stale snapshot would TTS for a session
                         // they no longer have open.
-                        guard ActiveSessionManager.shared.isActive(sessionUUID) else { return }
-                        guard let voiceManager = voiceManager else { return }
+                        guard ActiveSessionManager.shared.isActive(sessionUUID) else {
+                            LogManager.shared.log(ReplySpeechTally.droppedAtSpeakTimeNote(count: newAssistantTexts.count, sessionId: sessionUUID, activeNow: ActiveSessionManager.shared.activeSessionId), category: "SessionSync")
+                            return
+                        }
+                        guard let voiceManager = voiceManager else {
+                            LogManager.shared.log("⚠️ \(newAssistantTexts.count) reply(ies) for session \(sessionUUID.uuidString.lowercased()) not read: there is no voice output manager", category: "SessionSync")
+                            return
+                        }
                         // Queued, not spoken: each reply is read in full, in
                         // order, after whatever is already being read.
                         for text in newAssistantTexts {
@@ -982,6 +1002,7 @@ class SessionSyncManager {
                 // boundary are eligible for TTS.
                 var newRows = 0
                 var newAssistantTexts: [String] = []
+                var speech = ReplySpeechTally()
                 for wireMessage in payload.messages {
                     let inserted = self.upsertMessage(wireMessage, session: session, in: ctx)
                     if inserted {
@@ -991,13 +1012,26 @@ class SessionSyncManager {
                         // purged so `inserted` is true again, but the UUID set
                         // still remembers we already spoke it — preventing the
                         // 2-3x re-speak on signature churn (tmux-untethered-icf).
-                        if wireMessage.role == "assistant"
-                            && liveFromOffset > 0
-                            && wireMessage.offset >= liveFromOffset
-                            && self.claimUnspokenMessage(sessionId: wireMessage.sessionId, uuid: wireMessage.uuid) {
-                            newAssistantTexts.append(wireMessage.text)
+                        // Same tests in the same order as before; the tally only
+                        // records which one turned a reply away.
+                        if wireMessage.role == "assistant" {
+                            if liveFromOffset <= 0 {
+                                speech.boundaryNotSet += 1
+                            } else if wireMessage.offset < liveFromOffset {
+                                speech.belowBoundary += 1
+                            } else if self.claimUnspokenMessage(sessionId: wireMessage.sessionId, uuid: wireMessage.uuid) {
+                                newAssistantTexts.append(wireMessage.text)
+                                speech.eligible += 1
+                            } else {
+                                speech.alreadyAnnounced += 1
+                            }
                         }
                     }
+                }
+                if let note = speech.note(sessionId: payload.sessionId, boundary: liveFromOffset,
+                                          boundaryName: "liveFromOffset",
+                                          detail: "next_offset=\(payload.nextOffset) end_of_file=\(payload.endOfFile) active=\(ActiveSessionManager.shared.isActive(sessionUUID))") {
+                    LogManager.shared.log(note, category: "SessionSync")
                 }
 
                 // Advance the cursor. `max` absorbs out-of-order delivery
@@ -1110,8 +1144,14 @@ class SessionSyncManager {
                         let workingDirectory = session.workingDirectory
                         let voiceManager = self.voiceOutputManager
                         DispatchQueue.main.async {
-                            guard ActiveSessionManager.shared.isActive(sessionUUID) else { return }
-                            guard let voiceManager = voiceManager else { return }
+                            guard ActiveSessionManager.shared.isActive(sessionUUID) else {
+                                LogManager.shared.log(ReplySpeechTally.droppedAtSpeakTimeNote(count: newAssistantTexts.count, sessionId: sessionUUID, activeNow: ActiveSessionManager.shared.activeSessionId), category: "SessionSync")
+                                return
+                            }
+                            guard let voiceManager = voiceManager else {
+                                LogManager.shared.log("⚠️ \(newAssistantTexts.count) reply(ies) for session \(sessionUUID.uuidString.lowercased()) not read: there is no voice output manager", category: "SessionSync")
+                                return
+                            }
                             // Queued, not spoken: each reply is read in full, in
                             // order, after whatever is already being read.
                             for text in newAssistantTexts {

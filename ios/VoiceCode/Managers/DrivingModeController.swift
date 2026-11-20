@@ -260,14 +260,18 @@ final class DrivingModeController: ObservableObject {
     /// over from there.
     func exit() {
         guard isActive else { return }
+        if voiceInput.isRecording || headset.state == .recording {
+            dLog("⚠️ exiting mid-recording (micOpen=\(voiceInput.isRecording), headsetState=\(headset.state), recordingGate=\(voiceOutput.isRecordingActive), restoring headsetControl=\(savedSettings?.headsetModeEnabled.description ?? "?") blueParrott=\(savedSettings?.blueParrottEnabled.description ?? "?")): turning the button source off does not close the microphone, and the stuck-gate check stops with the mode")
+        }
         healthTimer?.cancel()
         healthTimer = nil
         power.end()
         restoreSettings()
         settings.drivingModeEnabled = false
         isActive = false
+        let heldDropped = heldReplies.count
         heldReplies.removeAll()
-        dLog("exited")
+        dLog("exited (micOpen=\(voiceInput.isRecording), headsetState=\(headset.state), recordingGate=\(voiceOutput.isRecordingActive), held replies dropped=\(heldDropped))")
     }
 
     func toggle(preferred: UUID? = nil) {

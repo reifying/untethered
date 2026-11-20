@@ -163,6 +163,11 @@ final class BlueParrottBLEManager: NSObject, ObservableObject {
     /// default (the hardware was found PERSISTENT).
     var appModePersistent = true
 
+    /// Button notifications received on the current connection, and when it began,
+    /// for the summary line logged when the connection ends.
+    private var buttonNotifiesThisConnection = 0
+    private var connectedAt: Date?
+
     /// The one UUID the public SDK header exposes (`BPHeadsetNative.h:9`).
     static let serviceUUID = BPGatt.service
 
@@ -289,6 +294,21 @@ final class BlueParrottBLEManager: NSObject, ObservableObject {
     /// (`isSDKModeEnabled`) is set by `applyAppMode()` on `discoverAndSubscribe`;
     /// here it is cleared whenever we are not physically connected.
     private func updatePublished(for state: BLEConnState) {
+        let nowConnected: Bool
+        switch state {
+        case .discovering, .live: nowConnected = true
+        default: nowConnected = false
+        }
+        if nowConnected, !isConnected {
+            buttonNotifiesThisConnection = 0
+            connectedAt = Date()
+        } else if !nowConnected, isConnected {
+            let seconds = connectedAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
+            bleLog("BlueParrottBLE: connection ended after \(seconds)s with \(buttonNotifiesThisConnection) button notification(s) (next state=\(state))")
+            if buttonNotifiesThisConnection == 0 {
+                bleLog("⚠️ BlueParrottBLE: no button notification arrived on that connection: either no button was pressed, or the headset was not in App Mode (see the 'App Mode characteristic' line)")
+            }
+        }
         switch state {
         case .discovering, .live:
             isConnected = true               // physically connected
@@ -459,6 +479,7 @@ extension BlueParrottBLEManager: BLECentralEvents {
         // and any flicker/strand are diagnosable from the log — App-Mode push delivers
         // these without a CCCD subscription, so the byte stream is the ground truth.
         bleLog("BlueParrottBLE: button NOTIFY \(bleHex(data)) → \(event)")
+        buttonNotifiesThisConnection += 1
         dispatch(event)
         emitRawSignal(for: event)
     }
@@ -641,6 +662,9 @@ private final class CBCentralAdapter: NSObject, BLECentral {
         case .noteAppMode(let value):
             let text = String(data: value, encoding: .utf8) ?? "<non-utf8>"
             bleLog("BlueParrottBLE: App Mode characteristic = '\(text)' (hex \(bleHex(value))) — hardware truth")
+            if !text.lowercased().hasPrefix("sdk") {
+                bleLog("⚠️ BlueParrottBLE: the headset is NOT in App Mode (mode='\(text)', wanted 'sdk') and this app assumes it is on and never writes it: button presses will not arrive")
+            }
         case .log(let message):
             bleLog("BlueParrottBLE: \(message)")
         }

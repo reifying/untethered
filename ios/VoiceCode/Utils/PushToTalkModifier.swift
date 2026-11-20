@@ -49,11 +49,14 @@ struct PushToTalkModifier: ViewModifier {
 
                 if press.phase == .down && !isHolding {
                     isHolding = true
+                    LogManager.shared.log("Option+Space down: starting a recording directly on the voice input, outside the session machine (already recording=\(voiceInput.isRecording))", category: "PushToTalk")
                     voiceInput.startRecording()
                     return .handled
                 } else if press.phase == .up && isHolding {
                     isHolding = false
                     voiceInput.stopRecording()
+                    // Nothing reads the transcript after this stop.
+                    LogManager.shared.log("⚠️ Option+Space up: recording stopped with a transcript of length=\(voiceInput.transcribedText.count) so far; push-to-talk does NOT send it or put it in the prompt field", category: "PushToTalk")
                     return .handled
                 }
                 return .ignored

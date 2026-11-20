@@ -225,9 +225,20 @@ struct MenuBarContentView: View {
 
     private func toggleRecording() {
         if voiceInput.isRecording {
+            let finalAlreadyIn = voiceInput.recognitionSettled
             voiceInput.stopRecording()
             transcription = voiceInput.transcribedText
+            // The text is taken at the moment of the stop. The recognizer's final
+            // result comes a little later and can hold more words; compare, for the log.
+            let taken = transcription.count
+            LogManager.shared.log("Mic stopped: took the transcript as it stood (length=\(taken), recognizer's final result already in=\(finalAlreadyIn))", category: "MenuBar")
+            voiceInput.awaitFinalTranscription { final in
+                if final.count != taken {
+                    LogManager.shared.log("⚠️ The recognizer's final transcript has length=\(final.count) but the quick prompt took length=\(taken) at stop: the last words are missing from what will be sent", category: "MenuBar")
+                }
+            }
         } else {
+            LogManager.shared.log("Mic started for a quick prompt (directly on the voice input, outside the session machine; connected=\(client.isConnected))", category: "MenuBar")
             voiceInput.startRecording()
             response = nil
         }

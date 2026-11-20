@@ -157,6 +157,7 @@ struct AuthenticationRequiredView: View {
         // Validate key format
         guard KeychainManager.shared.isValidAPIKeyFormat(key) else {
             validationError = "Invalid API key format. Must start with 'voice-code-' and be 43 characters."
+            LogManager.shared.log("API key rejected on the sign-in screen (the message shown says 'voice-code-'; the check wants 'untethered-'): \(KeychainManager.describeRejectedAPIKey(key))", category: "APIKey")
             showingManualEntry = true
             manualKeyInput = key
             return
@@ -241,6 +242,7 @@ private struct ManualKeyEntrySheet: View {
                         onSave()
                     } else {
                         validationError = "Invalid format. Must start with 'voice-code-' and be 43 characters."
+                        LogManager.shared.log("API key rejected in manual entry (the message shown says 'voice-code-'; the check wants 'untethered-'): \(KeychainManager.describeRejectedAPIKey(keyInput))", category: "APIKey")
                     }
                 }
                 .disabled(keyInput.isEmpty)

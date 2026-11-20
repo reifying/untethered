@@ -43,6 +43,7 @@ class AppSettings: ObservableObject {
     @Published var notifyOnResponse: Bool {
         didSet {
             UserDefaults.standard.set(notifyOnResponse, forKey: "notifyOnResponse")
+            LogManager.shared.log("notifyOnResponse set to \(notifyOnResponse). Nothing reads this setting: notifications are posted or not regardless of it", category: "AppSettings")
         }
     }
 
@@ -432,6 +433,9 @@ class AppSettings: ObservableObject {
                 guard let self = self else { return }
                 UserDefaults.standard.set(value, forKey: "serverURL")
                 self.sharedDefaults?.set(value, forKey: "serverURL")
+                // Saved half a second after the last keystroke, whether or not it is
+                // then applied: the next launch connects to whatever was typed.
+                LogManager.shared.log("Saved typed server address '\(value)' (0.5s after the last keystroke, not on Apply); the next launch uses it even if it is never applied", category: "AppSettings")
             }
             .store(in: &cancellables)
 
@@ -442,6 +446,7 @@ class AppSettings: ObservableObject {
                 guard let self = self else { return }
                 UserDefaults.standard.set(value, forKey: "serverPort")
                 self.sharedDefaults?.set(value, forKey: "serverPort")
+                LogManager.shared.log("Saved typed server port '\(value)' (0.5s after the last keystroke, not on Apply); the next launch uses it even if it is never applied", category: "AppSettings")
             }
             .store(in: &cancellables)
 
@@ -451,6 +456,7 @@ class AppSettings: ObservableObject {
             .sink { [weak self] value in
                 guard let self = self else { return }
                 UserDefaults.standard.set(value, forKey: "systemPrompt")
+                LogManager.shared.log("Saved typed system prompt (length=\(value.count), 0.5s after the last keystroke)", category: "AppSettings")
             }
             .store(in: &cancellables)
 

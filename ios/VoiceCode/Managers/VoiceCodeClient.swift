@@ -217,6 +217,10 @@ class VoiceCodeClient: ObservableObject {
         }
     }
     private var pongWaiters: [PongWaiter] = []
+    /// `pongsReceived` as it was when the last keepalive ping went out, and how many
+    /// keepalive intervals in a row have passed without it moving. For the log only.
+    private var pongsReceivedAtLastKeepalive: Int?
+    private var keepaliveIntervalsWithoutPong = 0
 
     // Continuations for async command execution requests (commandId -> continuation)
     // Returns nil when the command fails to start (command_error) or the connection drops.
@@ -721,7 +725,7 @@ class VoiceCodeClient: ObservableObject {
 
         // Check if we've exceeded max attempts
         if reconnectionAttempts >= maxReconnectionAttempts {
-            LogManager.shared.log("❌ [VoiceCodeClient] Max reconnection attempts (\(maxReconnectionAttempts)) reached. Stopping.", category: "VoiceCodeClient")
+            LogManager.shared.log("❌ [VoiceCodeClient] Max reconnection attempts (\(maxReconnectionAttempts)) reached. Stopping. Nothing retries from here (no wake or network-change trigger): the app stays offline until it is activated, the server address or key is applied, or driving mode forces a reconnect. serverURL=\(serverURL)", category: "VoiceCodeClient")
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.currentError = "Unable to connect to server after \(self.maxReconnectionAttempts) attempts. Please check your server settings."
@@ -762,6 +766,16 @@ class VoiceCodeClient: ObservableObject {
 
             // Only send ping if connected and authenticated
             if self.isConnected && self.isAuthenticated {
+                // Nothing acts on a missing pong. Say when the last keepalive ping
+                // got no answer in a whole interval: that is a connection that
+                // looks up and is not (half-open).
+                if let before = self.pongsReceivedAtLastKeepalive, self.pongsReceived == before {
+                    self.keepaliveIntervalsWithoutPong += 1
+                    if VoiceCodeClient.shouldLogMissedPong(consecutive: self.keepaliveIntervalsWithoutPong) {
+                        LogManager.shared.log("⚠️ [VoiceCodeClient] no pong in the \(Int(self.pingInterval))s since the last keepalive ping (\(self.keepaliveIntervalsWithoutPong) interval(s) in a row, pings sent=\(self.pingsSent), pongs received=\(self.pongsReceived), \(self.connectionStateDescription)): the connection may be half-open and nothing checks for that", category: "VoiceCodeClient")
+                    }
+                }
+                self.pongsReceivedAtLastKeepalive = self.pongsReceived
                 LogManager.shared.log("🏓 [VoiceCodeClient] Sending keepalive ping", category: "VoiceCodeClient")
                 self.ping()
             }
@@ -769,6 +783,8 @@ class VoiceCodeClient: ObservableObject {
         timer.resume()
 
         pingTimer = timer
+        pongsReceivedAtLastKeepalive = nil
+        keepaliveIntervalsWithoutPong = 0
         LogManager.shared.log("🏓 [VoiceCodeClient] Ping timer started (interval: \(self.pingInterval)s)", category: "VoiceCodeClient")
     }
 
@@ -910,6 +926,12 @@ class VoiceCodeClient: ObservableObject {
             switch type {
             case "hello":
                 // Mark as connected when we receive hello from server
+                if let note = VoiceCodeClient.connectedWithoutSocketNote(
+                    hasSocket: self.webSocket != nil, cause: "a hello handled after its socket was gone",
+                    serverURL: self.serverURL, reconnectTimerArmed: self.reconnectionTimer != nil,
+                    attempts: self.reconnectionAttempts) {
+                    LogManager.shared.log(note, category: "VoiceCodeClient")
+                }
                 self.isConnected = true
                 // The socket is live: there is nothing left to reconnect, so
                 // stop the retry timer. Leaving it armed is what made it wake
@@ -1112,6 +1134,10 @@ class VoiceCodeClient: ObservableObject {
                 // Any waiter whose target sequence has been reached is
                 // resumed. See `awaitPongBarrier`.
                 self.pongsReceived += 1
+                if self.keepaliveIntervalsWithoutPong > 0 {
+                    LogManager.shared.log("🏓 [VoiceCodeClient] pong received again after \(self.keepaliveIntervalsWithoutPong) keepalive interval(s) with none (pings sent=\(self.pingsSent), pongs received=\(self.pongsReceived))", category: "VoiceCodeClient")
+                    self.keepaliveIntervalsWithoutPong = 0
+                }
                 var stillPending: [PongWaiter] = []
                 for waiter in self.pongWaiters {
                     if self.pongsReceived >= waiter.target {
@@ -1553,7 +1579,7 @@ class VoiceCodeClient: ObservableObject {
         // Timeout after 120 seconds to prevent leaked handlers
         DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
             if let handler = self?.quickPromptHandlers.removeValue(forKey: quickPromptId) {
-                LogManager.shared.log("⏰ [VoiceCodeClient] Quick prompt timed out: \(quickPromptId)", category: "VoiceCodeClient")
+                LogManager.shared.log("⏰ [VoiceCodeClient] Quick prompt timed out: \(quickPromptId) — no `response` message for it in 120s (session=\(sessionId), connected=\(self?.isConnected ?? false)). The prompt was sent; the reply arrives as session history for that session, which this wait does not look at", category: "VoiceCodeClient")
                 handler("Error: Request timed out")
             }
         }
@@ -2422,6 +2448,9 @@ class VoiceCodeClient: ObservableObject {
             // CommandExecutionIntegrationTests.testExecuteMultipleCommandsConcurrently).
             DispatchQueue.main.async { [self] in
                 commandExecutionContinuations[commandId] = continuation
+                if webSocket == nil {
+                    LogManager.shared.log("⚠️ [VoiceCodeClient] execute_command \(commandId) started with no socket (\(connectionStateDescription)): it cannot be sent, and nothing resumes this caller until the next disconnect — its spinner hangs", category: "VoiceCodeClient")
+                }
 
                 let message: [String: Any] = [
                     "type": "execute_command",
@@ -2511,6 +2540,13 @@ class VoiceCodeClient: ObservableObject {
             sessionSyncManager.recordOutboundPrompt(sessionId: promptTarget)
         }
 
+        if webSocket == nil, !VoiceCodeClient.wireLogSilenced(type: outgoingType) {
+            LogManager.shared.log(VoiceCodeClient.droppedMessageNote(
+                summary: VoiceCodeClient.summarizeOutgoing(message),
+                promptTarget: PriorityQueueAdmission.promptTarget(ofOutgoing: message),
+                state: connectionStateDescription), category: "VoiceCodeClient")
+        }
+
         let message = URLSessionWebSocketTask.Message.string(text)
         webSocket?.send(message) { error in
             if let error = error {
@@ -2530,6 +2566,31 @@ class VoiceCodeClient: ObservableObject {
     // and short session-id prefixes. Add fields here when a new type
     // shows up — don't sprinkle ad-hoc LogManager calls in individual
     // case branches.
+
+    /// The log line for a message that had no socket to go out on. `sendMessage`
+    /// has already done its bookkeeping by then, so a dropped prompt has still taken
+    /// its session out of the priority queue and armed the reply ledger.
+    static func droppedMessageNote(summary: String, promptTarget: String?, state: String) -> String {
+        var note = "⚠️ [VoiceCodeClient] DROPPED outgoing \(summary) — no socket (\(state)); it is not queued or retried"
+        if let target = promptTarget {
+            note += ". It was a prompt for session \(target), which was still recorded as sent: removed from the priority queue and marked as awaiting a reply"
+        }
+        return note
+    }
+
+    /// The log line for "connected" being raised with no socket behind it, or nil
+    /// when there is a socket.
+    static func connectedWithoutSocketNote(hasSocket: Bool, cause: String, serverURL: String,
+                                           reconnectTimerArmed: Bool, attempts: Int) -> String? {
+        guard !hasSocket else { return nil }
+        return "⚠️ [VoiceCodeClient] isConnected set to true with NO socket (\(cause); serverURL=\(serverURL), reconnect timer armed=\(reconnectTimerArmed), attempts=\(attempts)): the UI shows connected, and this also cancels the retry that would have fixed it"
+    }
+
+    /// Whether to log the Nth keepalive interval in a row with no pong: the first
+    /// three, then every tenth, so a long half-open connection does not fill the log.
+    static func shouldLogMissedPong(consecutive: Int) -> Bool {
+        consecutive >= 1 && (consecutive <= 3 || consecutive % 10 == 0)
+    }
 
     static func summarizeOutgoing(_ message: [String: Any]) -> String {
         let type = (message["type"] as? String) ?? "?"

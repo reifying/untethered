@@ -191,6 +191,7 @@ class VoiceOutputManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegat
         LogManager.shared.log("🔇 STOPPING TTS — in-flight \(inFlight.uuidString.lowercased()) != active \(activeStr)", category: "VoiceOutput")
         currentUtterance = nil
         synthesizer.stopSpeaking(at: .immediate)
+        logQueueLeftWaiting(after: "a session change to \(activeStr)")
     }
 
     // MARK: - iOS Background Playback Support
@@ -545,6 +546,23 @@ class VoiceOutputManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegat
         return false
     }
 
+    /// Replies still queued when nothing is being read and nothing will start them.
+    /// Reading only moves on from the end of the utterance in flight, so a queue left
+    /// behind a stop waits until some later reply happens to be read and finishes.
+    private func logQueueLeftWaiting(after cause: String) {
+        guard let note = Self.queueLeftWaitingNote(pendingCount: pendingSpeech.count,
+                                                   hasCurrentUtterance: currentUtterance != nil,
+                                                   cause: cause) else { return }
+        let sessions = Set(pendingSpeech.map { $0.sessionId?.uuidString.lowercased().prefix(8).description ?? "none" }).sorted()
+        LogManager.shared.log("\(note) (their sessions: \(sessions.joined(separator: ",")), recordingActive=\(isRecordingActive))", category: "VoiceOutput")
+    }
+
+    /// The log line for a queue with no reader, or nil when there is no such queue.
+    static func queueLeftWaitingNote(pendingCount: Int, hasCurrentUtterance: Bool, cause: String) -> String? {
+        guard pendingCount > 0, !hasCurrentUtterance else { return nil }
+        return "⚠️ \(pendingCount) queued reply(ies) left waiting with nothing being read after \(cause): nothing starts them until another reply is read to its end"
+    }
+
     private func discardPendingSpeech(reason: String) {
         guard !pendingSpeech.isEmpty else { return }
         LogManager.shared.log("🔇 Discarding \(pendingSpeech.count) queued replies — \(reason)", category: "VoiceOutput")
@@ -690,6 +708,8 @@ class VoiceOutputManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegat
             if utterance === self.currentUtterance {
                 self.currentUtterance = nil
                 self.discardPendingSpeech(reason: "current utterance cancelled")
+            } else {
+                self.logQueueLeftWaiting(after: "a cancelled utterance that was no longer the current one")
             }
             #if os(iOS)
             self.stopKeepAliveTimer()

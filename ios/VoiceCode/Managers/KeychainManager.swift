@@ -85,6 +85,21 @@ class KeychainManager {
         return hexPart.unicodeScalars.allSatisfy { hexCharacterSet.contains($0) }
     }
 
+    /// Why a key was rejected, for the log, without any of the key itself: its
+    /// length, whether each rule passed, and whether it has spaces or line breaks
+    /// around it (a pasted key is not trimmed before it is checked).
+    static func describeRejectedAPIKey(_ key: String) -> String {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hex = CharacterSet(charactersIn: "0123456789abcdef")
+        let body = key.hasPrefix("untethered-") ? String(key.dropFirst(11)) : key
+        let nonHex = body.unicodeScalars.filter { !hex.contains($0) }.count
+        return "length=\(key.count) (want 43), prefix 'untethered-'=\(key.hasPrefix("untethered-")), "
+            + "old prefix 'voice-code-'=\(trimmed.hasPrefix("voice-code-")), "
+            + "characters that are not lowercase hex after the prefix=\(nonHex), "
+            + "surrounding whitespace=\(trimmed.count != key.count), "
+            + "valid once trimmed=\(KeychainManager.shared.isValidAPIKeyFormat(trimmed))"
+    }
+
     // MARK: - Keychain Operations
 
     /// Save API key to Keychain

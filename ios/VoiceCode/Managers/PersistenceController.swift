@@ -92,6 +92,19 @@ class PersistenceController {
 
     let container: NSPersistentContainer
 
+    /// The store file and its -wal and -shm companions, with sizes, for the log.
+    static func describeStoreFiles(_ storeURL: URL?) -> String {
+        guard let storeURL = storeURL else { return "store files: no store URL" }
+        let files = ["", "-wal", "-shm"].map { suffix -> String in
+            let path = storeURL.path + suffix
+            let name = storeURL.lastPathComponent + suffix
+            guard FileManager.default.fileExists(atPath: path) else { return "\(name)=absent" }
+            let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int
+            return "\(name)=\(size.map { "\($0) bytes" } ?? "present")"
+        }
+        return "store files in \(storeURL.deletingLastPathComponent().path): " + files.joined(separator: ", ")
+    }
+
     init(inMemory: Bool = false) {
         // Use shared model to prevent multiple entity description conflicts
         container = NSPersistentContainer(name: "VoiceCode", managedObjectModel: Self.sharedModel)
@@ -108,6 +121,10 @@ class PersistenceController {
         container.loadPersistentStores { description, error in
             if let error = error {
                 LogManager.shared.log("CoreData failed to load: \(error.localizedDescription)", category: "Persistence")
+                // The recovery below deletes the store for ANY load error, not only
+                // a corrupt file. Record what the error was and what is about to go.
+                let nsError = error as NSError
+                LogManager.shared.log("⚠️ Store load error domain=\(nsError.domain) code=\(nsError.code) reason=\(nsError.userInfo["reason"] ?? nsError.userInfo[NSUnderlyingErrorKey] ?? "none") — the store will be DELETED and recreated empty. \(Self.describeStoreFiles(description.url ?? self.container.persistentStoreDescriptions.first?.url))", category: "Persistence")
 
                 // Attempt recovery by deleting and recreating the store
                 if let storeURL = self.container.persistentStoreDescriptions.first?.url {
@@ -116,6 +133,7 @@ class PersistenceController {
                     do {
                         try FileManager.default.removeItem(at: storeURL)
                         LogManager.shared.log("Deleted corrupt store, reloading...", category: "Persistence")
+                        LogManager.shared.log("⚠️ After the delete (the -wal and -shm files are not removed with it): \(Self.describeStoreFiles(storeURL))", category: "Persistence")
 
                         // Attempt to reload after deletion
                         self.container.loadPersistentStores { recoveryDescription, recoveryError in
@@ -144,6 +162,10 @@ class PersistenceController {
 
         // Enable automatic merging of changes from parent context
         container.viewContext.automaticallyMergesChangesFromParent = true
+        if !inMemory {
+            // Once per launch, not per save: saves are far too frequent to log.
+            LogManager.shared.log("View context merges every background save twice: automaticallyMergesChangesFromParent=true and the didSave observer below also calls mergeChanges. Not logged per save.", category: "Persistence")
+        }
 
         // Set merge policy to prefer property-level changes
         container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy

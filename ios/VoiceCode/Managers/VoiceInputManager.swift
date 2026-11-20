@@ -79,6 +79,14 @@ class VoiceInputManager: NSObject, ObservableObject {
     private(set) var recognitionSettled = true
     private var transcriptWaiters: [(String) -> Void] = []
 
+    /// True while `startRecording` is waiting for speech to stop before it opens the
+    /// microphone. A stop that arrives in that window cannot cancel the start: the
+    /// microphone still opens afterwards, with nobody left to close it. Kept only so
+    /// the log can say that this happened.
+    private var startWaitingForSpeechToStop = false
+    private var stopArrivedWhileStartWaiting = false
+    private var configurationObserver: NSObjectProtocol?
+
     #if os(iOS)
     /// When this returns true, the recording audio session adds `.allowBluetoothHFP`
     /// (the HFP/SCO profile), engaging a Bluetooth headset's mic for input instead
@@ -202,8 +210,17 @@ class VoiceInputManager: NSObject, ObservableObject {
         // down, and the audio engine would start without producing audio
         // buffers — the user had to tap stop and tap mic again to recover.
         if let voiceOutputManager = voiceOutputManager, voiceOutputManager.isSpeaking {
+            startWaitingForSpeechToStop = true
+            let asked = CFAbsoluteTimeGetCurrent()
             voiceOutputManager.stop { [weak self] in
-                self?.startRecordingAfterTTSStopped(onSessionReady: onSessionReady)
+                guard let self = self else { return }
+                self.startWaitingForSpeechToStop = false
+                if self.stopArrivedWhileStartWaiting {
+                    self.stopArrivedWhileStartWaiting = false
+                    let waited = Int((CFAbsoluteTimeGetCurrent() - asked) * 1000)
+                    self.log("⚠️ VoiceInput: opening the microphone for a recording that was already stopped (the start waited \(waited)ms for speech to stop and the stop came first): nothing will close it, and the stop read the previous transcript (length=\(self.transcribedText.count))")
+                }
+                self.startRecordingAfterTTSStopped(onSessionReady: onSessionReady)
             }
         } else {
             voiceOutputManager?.stop()
@@ -354,7 +371,16 @@ class VoiceInputManager: NSObject, ObservableObject {
     /// Ignored when `generation` is not the current task's. Internal so tests can drive
     /// the recognizer's results without a live audio route.
     func applyRecognitionUpdate(generation: Int, transcription: String?, settles: Bool) {
-        guard generation == recognitionGeneration else { return }
+        guard generation == recognitionGeneration else {
+            // A partial result from an older task is dropped and matters to nobody.
+            // Its END is different: the recognizer callback that delivered it has
+            // also called stopRecording(), which does not check whose recording is
+            // running.
+            if settles {
+                log("⚠️ VoiceInput: recognition #\(generation) ended after recording #\(recognitionGeneration) had started, and its callback called stopRecording(): the current recording was stopped by the previous one (isRecording=\(isRecording), buffers so far=\(capturedBufferCount))")
+            }
+            return
+        }
         if let transcription { transcribedText = transcription }
         if settles { settleRecognition() }
     }
@@ -436,6 +462,7 @@ class VoiceInputManager: NSObject, ObservableObject {
         let build = buildCaptureEngine(recognitionRequest: recognitionRequest)
         audioEngine = build.engine
         captureMonitor = build.monitor
+        if let engine = build.engine { observeConfigurationChanges(of: engine) }
         return build.started
     }
 
@@ -521,6 +548,8 @@ class VoiceInputManager: NSObject, ObservableObject {
         }
         audioEngine = build.engine
         captureMonitor = build.monitor
+        // Registered here, on the main thread, not in the build: the build runs off it.
+        if let engine = build.engine { observeConfigurationChanges(of: engine) }
         guard build.started else {
             // Same as a synchronous start that returned false: nothing was recorded, and the
             // previous text must not be handed to whoever finalizes this attempt.
@@ -605,7 +634,9 @@ class VoiceInputManager: NSObject, ObservableObject {
     /// already-`endAudio()`'d request while not recording.
     func restartCapture() {
         guard captureMonitor != nil else {
-            log("VoiceInput: restartCapture ignored — no active capture")
+            // Also the path when the engine never started (unusable input format):
+            // no monitor was made, so the retry meant for a cold route cannot run.
+            log("VoiceInput: restartCapture ignored — no active capture (isRecording=\(isRecording), engine=\(audioEngine == nil ? "none" : "present"), input=\(currentInputDescription())); if the capture never started, this retry does nothing")
             return
         }
         log("VoiceInput: restartCapture — rebuilding capture engine (F3 recovery)")
@@ -626,7 +657,28 @@ class VoiceInputManager: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.onCaptureProducedAudio?() }
     }
 
+    /// Log when the audio hardware changes under a capture (the input device was
+    /// unplugged, a Bluetooth headset dropped or changed profile). The engine stops
+    /// itself when that happens and nothing here reacts, so the recording goes on
+    /// showing as live with no audio arriving. Logging only.
+    private func observeConfigurationChanges(of engine: AVAudioEngine) {
+        if let previous = configurationObserver {
+            NotificationCenter.default.removeObserver(previous)
+        }
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self, weak engine] _ in
+            guard let self = self else { return }
+            let format = engine?.inputNode.outputFormat(forBus: 0)
+            self.log("⚠️ VoiceInput: audio device configuration changed (isRecording=\(self.isRecording), engineRunning=\(engine?.isRunning ?? false), buffers so far=\(self.capturedBufferCount), input now=\(self.currentInputDescription()), format=\(Int(format?.sampleRate ?? 0))Hz/\(format?.channelCount ?? 0)ch): nothing restarts the capture, so a recording in progress gets no more audio")
+        }
+    }
+
     func stopRecording() {
+        if startWaitingForSpeechToStop {
+            stopArrivedWhileStartWaiting = true
+            log("⚠️ VoiceInput: stopRecording arrived while the start is still waiting for speech to stop: the microphone is not open yet and will open AFTER this stop")
+        }
         #if os(macOS)
         // A recording stopped while its microphone is still opening must not start when the
         // build finally returns.
@@ -719,6 +771,9 @@ class VoiceInputManager: NSObject, ObservableObject {
         // raised while actively recording, re-opening the feedback loop.
         if didRaiseRecordingGate {
             voiceOutputManager?.isRecordingActive = false
+        }
+        if let observer = configurationObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
         // Tear the capture down directly. Do NOT call stopRecording() from here: it
         // (and any subclass override of it) schedules a main-queue block that

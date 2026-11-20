@@ -38,10 +38,6 @@ struct VoiceCodeApp: App {
         LogManager.shared.startPersisting()
         // A frozen app leaves no crash report: log when the main thread stops answering, and where.
         if !TestingEnvironment.isTestRun { MainThreadWatchdog.shared.start() }
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
-                                               object: nil, queue: .main) { _ in
-            LogManager.shared.markCleanExit()
-        }
         #endif
         // Create instances in correct dependency order
         let settings = AppSettings()
@@ -73,6 +69,14 @@ struct VoiceCodeApp: App {
         )
         _headsetManager = StateObject(wrappedValue: headset)
         #if os(macOS)
+        // Registered here, once the headset manager exists, so its last line (the
+        // system output left moved off the headset) is written before the
+        // clean-exit marker.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: .main) { _ in
+            headset.logOutputRouteAtQuit()
+            LogManager.shared.markCleanExit()
+        }
         _drivingMode = StateObject(wrappedValue: DrivingModeController(
             settings: settings,
             client: voiceClient,
@@ -134,6 +138,9 @@ struct VoiceCodeApp: App {
                 Divider()
 
                 Button("Command Palette") {
+                    // ⌘K is also on the conversation toolbar's Cancel Prompt button.
+                    // Whichever of the two lines appears after a ⌘K is the one that won.
+                    LogManager.shared.log("Menu: Command Palette fired (⌘K or the menu item)", category: "Menu")
                     NotificationCenter.default.post(name: .showCommandPalette, object: nil)
                 }
                 .keyboardShortcut("k", modifiers: [.command])
@@ -167,6 +174,9 @@ struct VoiceCodeApp: App {
             // Session menu
             CommandMenu("Session") {
                 Button("New Session") {
+                    // ⌘N is also File ▸ New Window. If ⌘N opens a window instead, this
+                    // line is absent and "RootView appeared" shows a second window.
+                    LogManager.shared.log("Menu: Session ▸ New Session fired (⌘N or the menu item)", category: "Menu")
                     NotificationCenter.default.post(name: .createNewSession, object: nil)
                 }
                 .keyboardShortcut("n", modifiers: [.command])
@@ -280,6 +290,12 @@ struct RootView: View {
         navigationContent
             .onAppear {
                 LogManager.shared.log("🔵 RootView appeared, setting up recent sessions callback", category: "RootView")
+                #if os(macOS)
+                let mainWindows = NSApplication.shared.windows.filter(MenuBarHelpers.isMainAppWindow).count
+                if mainWindows > 1 {
+                    LogManager.shared.log("⚠️ RootView appeared in a second main window (\(mainWindows) open; File ▸ New Window or ⌘N). The windows share one connection, and this window now takes over the recent-sessions callback from the other", category: "RootView")
+                }
+                #endif
 
                 // Set up NotificationManager with VoiceOutputManager
                 NotificationManager.shared.setVoiceOutputManager(voiceOutput)
@@ -418,12 +434,14 @@ struct RootView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusSidebar)) { _ in
+            LogManager.shared.log("Focus Sidebar (⌘1): sidebar shown (was \(sidebarVisibility == .all ? "visible" : "hidden")); keyboard focus is NOT moved, that part is not implemented", category: "RootView")
             withAnimation {
                 sidebarVisibility = .all
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusConversation)) { _ in
             // Keep sidebar visible but focus is conceptual; no-op beyond ensuring detail is visible
+            LogManager.shared.log("Focus Conversation (⌘2): received and ignored, it does nothing (selected session=\(selectedSessionId?.uuidString.lowercased() ?? "none"))", category: "RootView")
         }
         .onReceive(NotificationCenter.default.publisher(for: .createNewSession)) { _ in
             NotificationCenter.default.post(name: .sidebarCreateNewSession, object: nil)
@@ -595,6 +613,7 @@ struct RootView: View {
                 sidebarVisibility = sidebarVisibility == .all ? .detailOnly : .all
             }
         case .runCommand(let commandId):
+            LogManager.shared.log("⚠️ Command palette: run command '\(commandId)' posted .executeCommand, which nothing observes: the command does NOT run (connected=\(client.isConnected), selected session=\(selectedSessionId?.uuidString.lowercased() ?? "none"))", category: "RootView")
             NotificationCenter.default.post(name: .executeCommand, object: commandId)
         }
     }

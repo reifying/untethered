@@ -167,6 +167,7 @@ struct APIKeySection: View {
         // Validate format
         guard KeychainManager.shared.isValidAPIKeyFormat(apiKeyInput) else {
             validationError = "Invalid format. Must start with 'voice-code-' and be 43 characters."
+            LogManager.shared.log("API key rejected in Settings (the message shown says 'voice-code-'; the check wants 'untethered-'): \(KeychainManager.describeRejectedAPIKey(apiKeyInput))", category: "APIKey")
             return false
         }
 

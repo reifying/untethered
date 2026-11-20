@@ -307,6 +307,7 @@ struct APIKeyManagementView: View {
 
         guard isValidKey else {
             validationError = validationMessage
+            LogManager.shared.log("API key rejected in key management (the message shown says 'voice-code-'; the check wants 'untethered-'): \(KeychainManager.describeRejectedAPIKey(newKeyInput))", category: "APIKey")
             return
         }
 

@@ -228,6 +228,48 @@ enum SessionReducer {
 
 private extension String { var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) } }
 
+// MARK: - Triage logging helpers (pure)
+
+extension SessionEvent {
+    /// The event's name for the log. `transcription` carries what the user said, so
+    /// only its length is given.
+    var logName: String {
+        switch self {
+        case .transcription(let text): return "transcription(length=\(text?.count ?? 0))"
+        default: return "\(self)"
+        }
+    }
+}
+
+extension SessionReducer {
+    /// What to write in the log when `reduce` ignored `event` in `state` (same state,
+    /// no effects) and the drop is one a person would notice: a button press that did
+    /// nothing, speech the machine will not track, a transcript nobody took. Nil for
+    /// the ignores that are routine (a second `captureEnded`, a `ttsEnded` when
+    /// nothing was being tracked), which would only fill the log.
+    static func ignoredEventNote(_ state: SessionState, _ event: SessionEvent,
+                                 source: ButtonSource) -> String? {
+        switch event {
+        case .tap, .doubleTap, .holdStarted, .repeatRequested:
+            let why: String
+            switch state {
+            case .finalizing: why = "the recording is being turned into a prompt and presses are not queued"
+            case .recording: why = "only a tap or a release ends a recording"
+            default: why = "no transition for it"
+            }
+            return "press dropped: \(event.logName) from \(source) in state=\(state) (\(why))"
+        case .holdEnded:
+            return "press dropped: holdEnded from \(source) in state=\(state) (no recording for the release to end)"
+        case .ttsStarted where state == .recording || state == .finalizing:
+            return "speech started in state=\(state) and is NOT tracked: the machine will not enter speaking, so a press will not stop this speech"
+        case .transcription where state != .finalizing:
+            return "\(event.logName) dropped in state=\(state): nothing was waiting for it, so it is not sent"
+        default:
+            return nil
+        }
+    }
+}
+
 /// Pure F3 capture-readiness decision: given how many audio buffers the route has
 /// delivered by the `captureGrace` window and how many warm-up restarts we've already
 /// spent, decide whether the route is live, should be restarted (cold), or has failed
@@ -256,5 +298,12 @@ enum CaptureReadiness {
     static func graceOutcome(bufferCount: Int, restartCount: Int) -> Outcome {
         if bufferCount >= minLiveBufferCount { return .live }
         return restartCount < maxRestarts ? .restart : .finalize
+    }
+
+    /// Text came back from a capture that delivered no audio at all. The recognizer
+    /// cannot have heard it, so it is the previous recording's text still sitting in
+    /// the transcript field. Used to say so in the log; it changes nothing.
+    static func isLikelyStaleTranscript(bufferCount: Int, textLength: Int) -> Bool {
+        bufferCount == 0 && textLength > 0
     }
 }

@@ -151,6 +151,11 @@ struct SessionSidebarView: View {
                 Section(isExpanded: $commandsExpanded) {
                     ForEach(sortedProjectCommands, id: \.id) { command in
                         CommandSidebarRow(command: command)
+                            // The row has no action. This only records the click, and
+                            // does not take the tap away from the list.
+                            .simultaneousGesture(TapGesture().onEnded {
+                                LogManager.shared.log("⚠️ Sidebar command row '\(command.id)' clicked: these rows have no action, nothing runs", category: "SessionSidebar")
+                            })
                     }
                 } header: {
                     Label("Commands", systemImage: "terminal")

@@ -245,6 +245,7 @@ struct ConnectionSettingsTab: View {
 
         guard KeychainManager.shared.isValidAPIKeyFormat(apiKeyInput) else {
             apiKeyError = "Invalid format. Must start with 'untethered-' and be 43 characters."
+            LogManager.shared.log("API key rejected in Mac Settings: \(KeychainManager.describeRejectedAPIKey(apiKeyInput))", category: "APIKey")
             return
         }
 

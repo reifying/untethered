@@ -125,6 +125,10 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
 
         // Store full response text for action handling
         pendingResponses[notificationId] = text
+        // Written from whatever thread this async function runs on, and entries
+        // only leave when the notification's own buttons are used.
+        let pendingCount = pendingResponses.count
+        let onMainThread = Thread.isMainThread
 
         // Add full text to userInfo for retrieval in action handler
         var userInfo: [String: Any] = [
@@ -146,7 +150,7 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
         // Post notification
         do {
             try await UNUserNotificationCenter.current().add(request)
-            LogManager.shared.log("📬 Posted notification for Claude response (ID: \(notificationId))", category: "NotificationManager")
+            LogManager.shared.log("📬 Posted notification for Claude response (ID: \(notificationId)); pendingResponses now holds \(pendingCount) text(s), written on the main thread=\(onMainThread), text length=\(text.count)", category: "NotificationManager")
         } catch {
             LogManager.shared.log("❌ Failed to post notification: \(error.localizedDescription)", category: "NotificationManager")
         }

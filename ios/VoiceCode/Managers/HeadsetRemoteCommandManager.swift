@@ -352,7 +352,11 @@ class HeadsetRemoteCommandManager: ObservableObject {
         voiceInput.$isRecording
             .receive(on: DispatchQueue.main)
             .sink { [weak self] isRecording in
-                guard let self = self, !isRecording else { return }
+                guard let self = self else { return }
+                if isRecording {
+                    self.noteMicOpened()
+                    return
+                }
                 self.handleSystemEvent(.captureEnded)
             }
             .store(in: &cancellables)
@@ -433,7 +437,10 @@ class HeadsetRemoteCommandManager: ObservableObject {
         guard isActive else { return }
         // Stop recording first — otherwise the audio engine stays live after deactivation.
         if state == .recording {
+            hLogWarning("Headset: deactivating in state=recording, stopping the microphone (micOpen=\(voiceInput.isRecording)); what was said is not sent")
             voiceInput.stopRecording()
+        } else if voiceInput.isRecording {
+            hLogWarning("Headset: deactivating with the microphone open but state=\(state): nothing here stops that recording")
         }
         #if os(macOS)
         restoreOutputAfterCapture()   // safety: deactivate stops recording without the reducer stopCapture path
@@ -892,6 +899,13 @@ extension HeadsetRemoteCommandManager {
         keepAliveStartedCount += 1
         #endif
         hLog("Headset: keep-alive started — looping=\(played)")
+        #if os(macOS)
+        if !isActive {
+            // Only deactivate() stops the tone, and that returns early while headset
+            // control is off, so this one plays until the app quits.
+            hLogWarning("Headset: keep-alive started with headset control OFF (isActive=false, headsetModeEnabled=\(settings.headsetModeEnabled), blueParrottEnabled=\(settings.blueParrottEnabled), blueParrottConnected=\(blueParrottBLEManager?.isConnected == true), state=\(state)): nothing stops it until headset control is turned on and off again")
+        }
+        #endif
     }
 
     func stopKeepAlive() {
@@ -1051,6 +1065,9 @@ extension HeadsetRemoteCommandManager {
         // other trace — this is what makes a UI toggle / cross-source state issue
         // diagnosable from shared logs.
         hLog("Session: button \(event) source=\(source) state=\(state)")
+        if stateMachineEngaged, voiceOutput.isSpeaking, state != .speaking {
+            hLogWarning("Session: this press arrived while speech is playing but state=\(state), not speaking: the speech is untracked and the press is handled as for \(state)")
+        }
         // The on-screen mic button (.ui) is a deliberate in-app action and ALWAYS acts.
         // The engagement gate exists only to suppress HEADSET / media-key events when
         // hands-free is off (so a disabled headset can't drive recording) — it must not
@@ -1075,8 +1092,32 @@ extension HeadsetRemoteCommandManager {
         // (state != idle). A UI-button recording started while hands-free is off must
         // still receive its capture / transcription / TTS events to finalize — otherwise
         // `.recording` would strand with the engagement gate dropping `captureEnded`.
-        guard stateMachineEngaged || state != .idle else { return }
+        guard stateMachineEngaged || state != .idle else {
+            // Routine for speech and capture events while the headset is off. A
+            // transcript is different: it is what the user said, and it goes nowhere.
+            if case .transcription = event {
+                hLogWarning("Session: \(event.logName) dropped — the machine is idle and not engaged, so it is not sent")
+            }
+            return
+        }
         ingest(event, source: lastButtonSource)
+    }
+
+    /// The microphone just opened. When the session machine did not open it (the
+    /// menu bar mic, Option+Space, or a start that was deferred behind speech and
+    /// ran after its own stop) the machine will neither stop it nor send what is said.
+    fileprivate func noteMicOpened() {
+        guard state != .recording else { return }
+        hLogWarning("Session: microphone opened while state=\(state): the session machine did not start this recording and will not stop or send it (engaged=\(stateMachineEngaged), recordingGate=\(voiceOutput.isRecordingActive))")
+    }
+
+    /// One line at quit when the system output is still moved off the headset: the
+    /// move is a system-wide setting and nothing puts it back.
+    func logOutputRouteAtQuit() {
+        #if os(macOS)
+        guard let saved = savedOutputDeviceID else { return }
+        hLogWarning("Headset: quitting with the system output still moved to the built-in device; it was on \(MacAudioOutput.deviceUID(saved) ?? "device \(saved)") and is NOT put back (state=\(state))")
+        #endif
     }
 
     /// True when `event` from `source` would BEGIN a recording in the current state — the
@@ -1103,7 +1144,13 @@ extension HeadsetRemoteCommandManager {
         defer { isIngesting = false }
         while !pendingSessionEvents.isEmpty {
             let (e, src) = pendingSessionEvents.removeFirst()
+            let oldState = state
             let (newState, effects) = SessionReducer.reduce(state, e, source: src)
+            if newState != oldState {
+                hLog("Session: \(oldState) → \(newState) on \(e.logName) (source=\(src))")
+            } else if effects.isEmpty, let note = SessionReducer.ignoredEventNote(oldState, e, source: src) {
+                hLogWarning("Session: \(note)")
+            }
             state = newState
             for effect in effects { apply(effect) }
         }
@@ -1121,7 +1168,12 @@ extension HeadsetRemoteCommandManager {
             // Prefer the injected rich send (UI's `sendPromptText`); fall back to the
             // bare `buildAndSend` when no ConversationView is wired. One send path for
             // headset + UI + silence-timeout finalize.
+            if !settings.headsetAutoSend {
+                // Only the iOS code reads this setting.
+                hLogWarning("Session: 'Auto-send on recording stop' is OFF (headsetAutoSend=false) but the Mac does not read it: sending anyway")
+            }
             let sent = sendVoicePrompt?(text) ?? buildAndSend(text)
+            hLog("Session: prompt length=\(text.count) handed to \(sendVoicePrompt != nil ? "the conversation view on screen" : "the active session directly") sent=\(sent) connected=\(client.isConnected)")
             if sent {
                 // Confirmed send → "got it". Played here (not as a reducer effect alongside
                 // the optimistic `.sendPrompt`) so a FAILED send can't lie ("sent" → "error").
@@ -1286,7 +1338,14 @@ extension HeadsetRemoteCommandManager {
     #endif
 
     private func stopSessionCaptureAndReadTranscription() {
+        // Read before the stop clears the monitor: how much audio THIS recording got.
+        let capturedBuffers = voiceInput.capturedBufferCount
         voiceInput.stopRecording()
+        #if os(macOS)
+        if let saved = savedOutputDeviceID {
+            hLog("Session: capture stopped; system output stays on the built-in device (moved off \(MacAudioOutput.deviceUID(saved) ?? "device \(saved)")) until a reply is spoken")
+        }
+        #endif
         // NOTE: output is deliberately LEFT on the built-in device here — it is restored to
         // the headset only when a spoken response actually starts (the $isSpeaking sink).
         // Restoring after every capture re-established A2DP and the next recording's reroute
@@ -1300,6 +1359,10 @@ extension HeadsetRemoteCommandManager {
         voiceInput.awaitFinalTranscription { [weak self] finalText in
             guard let self = self else { return }
             let text = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            hLog("Session: transcript length=\(text.count) from a capture of \(capturedBuffers) buffers (state=\(self.state), micOpen=\(self.voiceInput.isRecording))")
+            if CaptureReadiness.isLikelyStaleTranscript(bufferCount: capturedBuffers, textLength: text.count) {
+                hLogWarning("Session: text (length=\(text.count)) from a capture that delivered no audio: this is the PREVIOUS recording's text and it is about to be sent again")
+            }
             self.handleSystemEvent(.transcription(text.isEmpty ? nil : text))
         }
     }
@@ -1432,7 +1495,11 @@ extension HeadsetRemoteCommandManager {
             .receive(on: DispatchQueue.main)
             .dropFirst()
             .sink { [weak self] connected in
-                guard let self = self, !connected else { return }
+                guard let self = self else { return }
+                // The keep-alive tone is only chosen when it is (re)started, so a
+                // headset that connects or drops leaves it as it was.
+                hLog("Headset: BlueParrott connected=\(connected); keep-alive playing=\(self.keepAlivePlayer?.isPlaying ?? false) is NOT re-evaluated on this change (headset control=\(self.isActive), state=\(self.state))")
+                guard !connected else { return }
                 self.handleSystemEvent(.captureEnded)
             }
         ble.start()
@@ -1447,6 +1514,9 @@ extension HeadsetRemoteCommandManager {
     }
 
     func stopBlueParrott() {
+        if blueParrottBLEManager != nil, state == .recording || voiceInput.isRecording {
+            hLogWarning("Headset: BlueParrott turned off mid-recording (state=\(state), micOpen=\(voiceInput.isRecording), headset control=\(isActive), recordingGate=\(voiceOutput.isRecordingActive)): its button can no longer end this recording and the microphone stays open until the on-screen mic or the recognizer ends it")
+        }
         blueParrottBLEManager?.stop()
         blueParrottBLEManager = nil
         gestureRecognizer = nil
