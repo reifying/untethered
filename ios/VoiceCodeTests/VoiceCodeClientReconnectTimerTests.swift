@@ -168,8 +168,7 @@ final class VoiceCodeClientReconnectTimerTests: XCTestCase {
     /// the next one *even when `connect()` bails out early*. The old
     /// repeating timer papered over this by re-firing forever at the
     /// attempt-0 interval, which advanced the attempt counter roughly once a
-    /// second and exhausted all 20 attempts in ~23s instead of the ~17
-    /// minutes the cap is documented to buy.
+    /// second and never backed off to the capped interval.
     func testTickRetriesAndRearmsEvenWhenConnectBailsOut() {
         XCTAssertEqual(client.reconnectionAttemptsForTesting, 0)
 
@@ -218,20 +217,99 @@ final class VoiceCodeClientReconnectTimerTests: XCTestCase {
                       "A disconnected-on-purpose client must produce no reconnection wakeups")
     }
 
-    /// Attempts exhausted is terminal: surface the error and stop, rather
-    /// than keep waking the device.
-    func testAttemptsExhaustedStopsRetrying() {
-        for _ in 0..<25 {
+    // MARK: - A long outage keeps retrying (the backend may start after the app)
+
+    /// The app used to give up after 20 attempts (about 8.5 minutes) and stay offline
+    /// until it was activated again, so a backend started after the app was never found.
+    func testRetryingContinuesPastTwentyAttempts() {
+        for _ in 0..<45 {
+            client.handleReconnectionTick()
+        }
+
+        XCTAssertEqual(client.reconnectionAttemptsForTesting, 45)
+        XCTAssertTrue(client.isReconnectionTimerArmedForTesting,
+                      "A retry must still be scheduled however long the server has been away")
+        XCTAssertTrue(loggedLines(containing: "Max reconnection attempts").isEmpty)
+    }
+
+    func testLongOutageIsReportedOnce() {
+        for _ in 0..<45 {
+            client.handleReconnectionTick()
+        }
+
+        XCTAssertEqual(loggedLines(containing: "Still offline after").count, 1)
+    }
+
+    /// At the capped interval a long outage would otherwise write a burst of lines per
+    /// attempt and flush the 5000-line log buffer overnight.
+    func testLongOutageLogsOneAttemptInTen() {
+        let interval = VoiceCodeClient.quietRetryLogInterval
+        let quietFrom = VoiceCodeClient.reconnectionAttemptsBeforeQuiet
+        for _ in 0..<quietFrom {
+            client.handleReconnectionTick()
+        }
+        LogManager.shared.clearLogs()
+
+        for _ in 0..<(interval * 2) {
             client.handleReconnectionTick()
         }
         drainMainQueue()
 
-        XCTAssertFalse(client.isReconnectionTimerArmedForTesting,
-                       "Once the attempt cap is reached, nothing further may be scheduled")
-        XCTAssertFalse(loggedLines(containing: "Max reconnection attempts").isEmpty,
-                       "Giving up must be recorded")
-        XCTAssertNotNil(client.currentError,
-                        "Giving up must surface an error the UI can show")
+        XCTAssertEqual(loggedLines(containing: "Reconnection timer fired").count, 2)
+        XCTAssertEqual(loggedLines(containing: "Attempting reconnection").count, 2)
+        XCTAssertEqual(loggedLines(containing: "Server not configured").count, 2,
+                       "connect()'s own routine line follows the same rule")
+    }
+
+    func testQuietAttemptRule() {
+        let quietFrom = VoiceCodeClient.reconnectionAttemptsBeforeQuiet
+        let interval = VoiceCodeClient.quietRetryLogInterval
+        for attempt in 1...quietFrom {
+            XCTAssertFalse(VoiceCodeClient.isQuietAttempt(attempt), "attempt \(attempt) is logged in full")
+        }
+        XCTAssertTrue(VoiceCodeClient.isQuietAttempt(quietFrom + 1))
+        let nextLogged = (quietFrom / interval + 1) * interval
+        XCTAssertFalse(VoiceCodeClient.isQuietAttempt(nextLogged))
+        XCTAssertTrue(VoiceCodeClient.isQuietAttempt(nextLogged + 1))
+    }
+
+    /// A deliberate teardown resets the outage, so a later outage logs in full again.
+    func testLoggingIsFullAgainAfterTheOutageEnds() {
+        for _ in 0..<(VoiceCodeClient.reconnectionAttemptsBeforeQuiet + 1) {
+            client.handleReconnectionTick()
+        }
+        XCTAssertTrue(client.isQuietRetry)
+
+        client.disconnect()
+
+        XCTAssertFalse(client.isQuietRetry)
+    }
+
+    /// Past the old cap the delay stays at the capped interval: finite and bounded.
+    func testDelayStaysBoundedForAnyAttempt() {
+        #if os(macOS)
+        let cap: TimeInterval = 10
+        #else
+        let cap: TimeInterval = 30
+        #endif
+        for attempt in [20, 25, 100, 10_000] {
+            let delay = client.calculateReconnectionDelay(attempt: attempt)
+            XCTAssertTrue(delay.isFinite, "attempt \(attempt)")
+            XCTAssertGreaterThanOrEqual(delay, cap * 0.75, "attempt \(attempt)")
+            XCTAssertLessThanOrEqual(delay, cap * 1.25, "attempt \(attempt)")
+        }
+    }
+
+    /// The terminal states still stop retrying, long outage or not.
+    func testLongOutageStillStopsForReauthentication() {
+        for _ in 0..<(VoiceCodeClient.reconnectionAttemptsBeforeQuiet + 5) {
+            client.handleReconnectionTick()
+        }
+        client.requiresReauthentication = true
+
+        client.handleReconnectionTick()
+
+        XCTAssertFalse(client.isReconnectionTimerArmedForTesting)
     }
 
     // MARK: - A failure of a replaced socket is not a failure of the connection

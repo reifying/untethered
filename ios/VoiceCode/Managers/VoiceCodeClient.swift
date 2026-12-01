@@ -92,8 +92,19 @@ class VoiceCodeClient: ObservableObject {
     private let pingInterval: TimeInterval = 30.0  // Send ping every 30 seconds
     private var serverURL: String
     private var reconnectionAttempts = 0
-    private var maxReconnectionDelay: TimeInterval = 30.0 // Max 30 seconds (per design spec)
-    private var maxReconnectionAttempts = 20 // ~17 minutes max
+    /// Longest wait between retries. The Mac retries more often: it is on power, a refused
+    /// connection costs nothing, and the usual outage is the backend still starting up.
+    #if os(macOS)
+    private var maxReconnectionDelay: TimeInterval = 10.0
+    #else
+    private var maxReconnectionDelay: TimeInterval = 30.0 // per design spec
+    #endif
+    /// Retries never stop while the socket is down (a backend started after the app
+    /// must still be found). Past this many, the outage is logged once and the routine
+    /// per-attempt lines are kept to one attempt in `quietRetryLogInterval`, so a long
+    /// outage cannot flush the 5000-line log buffer.
+    static let reconnectionAttemptsBeforeQuiet = 20
+    static let quietRetryLogInterval = 10
     private var serverAuthVersion: Int?  // auth_version from hello message
 
     /// API key loaded from Keychain for authentication
@@ -317,6 +328,16 @@ class VoiceCodeClient: ObservableObject {
         ) { [weak self] _ in
             self?.handleAppBecameActive()
         }
+        // After sleep the socket is usually dead and the retry timer far off. Try now,
+        // even if the app is not the active one (headset use, menu bar only).
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            LogManager.shared.log("💤 [VoiceCodeClient] Mac woke from sleep", category: "VoiceCodeClient")
+            self?.handleAppBecameActive()
+        }
         #endif
 
         // Handle app entering background / resigning active
@@ -474,6 +495,21 @@ class VoiceCodeClient: ObservableObject {
         }
     }
 
+    /// True while a long outage is being retried and this attempt's routine lines
+    /// (connecting, failed, timer fired) should not be logged. Main queue only.
+    var isQuietRetry: Bool { Self.isQuietAttempt(reconnectionAttempts) }
+
+    /// Whether retry number `attempt` (1-based) logs its routine lines quietly.
+    static func isQuietAttempt(_ attempt: Int) -> Bool {
+        attempt > reconnectionAttemptsBeforeQuiet && attempt % quietRetryLogInterval != 0
+    }
+
+    /// Log a routine connection line unless a long outage is being retried quietly.
+    private func logConnectionRoutine(_ message: String) {
+        guard !isQuietRetry else { return }
+        LogManager.shared.log(message, category: "VoiceCodeClient")
+    }
+
     /// Computed property for connection state summary logging
     private var connectionStateDescription: String {
         let socketState = socketStateString(webSocket?.state)
@@ -489,7 +525,7 @@ class VoiceCodeClient: ObservableObject {
         let hasHost = !((parsed?.host) ?? "").isEmpty
         let hasPort = (parsed?.port ?? 0) > 0
         guard parsed != nil, hasHost, hasPort else {
-            LogManager.shared.log("Server not configured; skipping connect (serverURL=\(serverURL))", category: "VoiceCodeClient")
+            logConnectionRoutine("Server not configured; skipping connect (serverURL=\(serverURL))")
             DispatchQueue.main.async { [weak self] in
                 self?.currentError = "Server not configured"
             }
@@ -523,7 +559,7 @@ class VoiceCodeClient: ObservableObject {
         }
 
         self.sessionId = sessionId
-        LogManager.shared.log("Connecting to WebSocket: \(serverURL)", category: "VoiceCodeClient")
+        logConnectionRoutine("Connecting to WebSocket: \(serverURL)")
 
         guard let url = URL(string: serverURL) else {
             currentError = "Invalid server URL"
@@ -534,14 +570,14 @@ class VoiceCodeClient: ObservableObject {
         let request = URLRequest(url: url)
         webSocket = URLSession.shared.webSocketTask(with: request)
         webSocket?.resume()
-        LogManager.shared.log("WebSocket task resumed", category: "VoiceCodeClient")
+        logConnectionRoutine("WebSocket task resumed")
 
         receiveMessage()
         setupReconnection()
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            LogManager.shared.log("🔄 VoiceCodeClient: WebSocket created, awaiting hello", category: "VoiceCodeClient")
+            self.logConnectionRoutine("🔄 VoiceCodeClient: WebSocket created, awaiting hello")
             self.currentError = nil
             // Note: isConnected will be set true when we receive "hello"
         }
@@ -565,6 +601,9 @@ class VoiceCodeClient: ObservableObject {
         stopPingTimer()
 
         stopReconnectionTimer()
+        // A deliberate disconnect ends any outage: the next connect starts the backoff
+        // (and full logging) over.
+        reconnectionAttempts = 0
 
         webSocket?.cancel(with: .goingAway, reason: nil)
         webSocket = nil
@@ -708,7 +747,10 @@ class VoiceCodeClient: ObservableObject {
         // timer if this connection dies later.
         guard !isConnected else { return }
 
-        LogManager.shared.log("🔄 Reconnection timer fired: \(connectionStateDescription)", category: "VoiceCodeClient")
+        // Logged for the attempt about to be made, so judge quiet by its number.
+        if !Self.isQuietAttempt(reconnectionAttempts + 1) {
+            LogManager.shared.log("🔄 Reconnection timer fired: \(connectionStateDescription)", category: "VoiceCodeClient")
+        }
 
         // Don't reconnect if reauthentication is required - user must provide new credentials
         if requiresReauthentication {
@@ -723,19 +765,17 @@ class VoiceCodeClient: ObservableObject {
             return
         }
 
-        // Check if we've exceeded max attempts
-        if reconnectionAttempts >= maxReconnectionAttempts {
-            LogManager.shared.log("❌ [VoiceCodeClient] Max reconnection attempts (\(maxReconnectionAttempts)) reached. Stopping. Nothing retries from here (no wake or network-change trigger): the app stays offline until it is activated, the server address or key is applied, or driving mode forces a reconnect. serverURL=\(serverURL)", category: "VoiceCodeClient")
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.currentError = "Unable to connect to server after \(self.maxReconnectionAttempts) attempts. Please check your server settings."
-            }
-            return
+        // No attempt cap: a backend that starts after the app (or comes back after a long
+        // outage) must still be found, and nothing else would ever retry. It used to give
+        // up after 20 attempts, about 8.5 minutes, and stay offline until the app was
+        // activated again.
+        if reconnectionAttempts == Self.reconnectionAttemptsBeforeQuiet {
+            LogManager.shared.log("⚠️ [VoiceCodeClient] Still offline after \(reconnectionAttempts) attempts; retrying every ~\(Int(maxReconnectionDelay))s until the server answers, logging one attempt in \(Self.quietRetryLogInterval). serverURL=\(serverURL)", category: "VoiceCodeClient")
         }
 
         reconnectionAttempts += 1
         let nextDelay = calculateReconnectionDelay(attempt: reconnectionAttempts)
-        LogManager.shared.log("Attempting reconnection (attempt \(reconnectionAttempts)/\(maxReconnectionAttempts), next delay: \(String(format: "%.1f", nextDelay))s)...", category: "VoiceCodeClient")
+        logConnectionRoutine("Attempting reconnection (attempt \(reconnectionAttempts), next delay: \(String(format: "%.1f", nextDelay))s)...")
         connect()
 
         // `connect()` arms the next retry when it actually opens a socket,
@@ -745,7 +785,7 @@ class VoiceCodeClient: ObservableObject {
         // delay: leaving them unarmed would strand the client offline, and
         // the old repeating timer covered them only by re-firing forever at
         // the attempt-0 interval, which burned all 20 attempts in ~23s
-        // instead of the ~17 minutes the attempt cap is documented to buy.
+        // instead of backing off to the capped interval.
         if reconnectionTimer == nil {
             setupReconnection()
         }
@@ -791,7 +831,8 @@ class VoiceCodeClient: ObservableObject {
     /// Stop the ping timer
     /// Called on disconnect or connection failure
     private func stopPingTimer() {
-        pingTimer?.cancel()
+        guard let timer = pingTimer else { return }
+        timer.cancel()
         pingTimer = nil
         LogManager.shared.log("🏓 [VoiceCodeClient] Ping timer stopped", category: "VoiceCodeClient")
     }
@@ -833,12 +874,10 @@ class VoiceCodeClient: ObservableObject {
                 }
 
             case .failure(let error):
-                // Log the error details for debugging
-                LogManager.shared.log("WebSocket receive failed: \(error.localizedDescription)", category: "VoiceCodeClient")
-
                 // Clear WebSocket reference inside main queue to ensure thread safety
                 // Both connect() and this failure handler must access webSocket on main thread
                 DispatchQueue.main.async { [weak self] in
+                    self?.logConnectionRoutine("WebSocket receive failed: \(error.localizedDescription)")
                     self?.handleSocketFailure(errorDescription: error.localizedDescription, failedSocket: socket)
                 }
             }
@@ -872,7 +911,7 @@ class VoiceCodeClient: ObservableObject {
         // The answer to a command sent on this socket will never come.
         failPendingCommandLaunches()
 
-        LogManager.shared.log("🔄 VoiceCodeClient updating: isConnected=false (failure)", category: "VoiceCodeClient")
+        logConnectionRoutine("🔄 VoiceCodeClient updating: isConnected=false (failure)")
         isConnected = false
         // Auth state is socket-scoped; clear it so subscribe()'s
         // isAuthenticated guard doesn't let calls through during

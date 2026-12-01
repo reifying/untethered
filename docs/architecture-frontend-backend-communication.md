@@ -296,9 +296,9 @@ ConversationView observes `sessionHistoryDidUpdate`:
 - Stops reconnection until user provides new credentials
 
 ### Connection Errors
-- Exponential backoff: `min(2^attempt, 30s)` with ±25% jitter
-- Max 20 attempts (~17 minutes)
-- Resets on successful connection or app foreground
+- Exponential backoff: `min(2^attempt, cap)` with ±25% jitter; cap is 30s on iOS, 10s on macOS
+- No attempt limit: retries continue until the server answers (a backend started after the app must still be found). After 20 attempts the outage is logged once and routine per-attempt lines drop to one attempt in ten
+- Resets on successful connection, deliberate disconnect, app foreground, or (macOS) wake from sleep
 
 ### Message Errors
 - Invalid JSON silently logged

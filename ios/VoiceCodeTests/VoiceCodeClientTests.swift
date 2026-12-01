@@ -1159,45 +1159,19 @@ final class VoiceCodeClientTests: XCTestCase {
     }
 
     func testExponentialBackoffWithJitter() {
-        // Test exponential backoff calculation with jitter
-        // Formula: base = min(2^attempt, 30), jitter = ±25%
-        let maxDelay: TimeInterval = 30.0
-
-        // Test that delay function exists and calculates reasonable values
-        // Attempt 0: base = 1s, with jitter should be 0.75-1.25
-        let delay0 = client.calculateReconnectionDelay(attempt: 0)
-        XCTAssertGreaterThanOrEqual(delay0, 0.75)
-        XCTAssertLessThanOrEqual(delay0, 1.25)
-
-        // Attempt 1: base = 2s, with jitter should be 1.5-2.5
-        let delay1 = client.calculateReconnectionDelay(attempt: 1)
-        XCTAssertGreaterThanOrEqual(delay1, 1.5)
-        XCTAssertLessThanOrEqual(delay1, 2.5)
-
-        // Attempt 2: base = 4s, with jitter should be 3-5
-        let delay2 = client.calculateReconnectionDelay(attempt: 2)
-        XCTAssertGreaterThanOrEqual(delay2, 3.0)
-        XCTAssertLessThanOrEqual(delay2, 5.0)
-
-        // Attempt 3: base = 8s, with jitter should be 6-10
-        let delay3 = client.calculateReconnectionDelay(attempt: 3)
-        XCTAssertGreaterThanOrEqual(delay3, 6.0)
-        XCTAssertLessThanOrEqual(delay3, 10.0)
-
-        // Attempt 4: base = 16s, with jitter should be 12-20
-        let delay4 = client.calculateReconnectionDelay(attempt: 4)
-        XCTAssertGreaterThanOrEqual(delay4, 12.0)
-        XCTAssertLessThanOrEqual(delay4, 20.0)
-
-        // Attempt 5: base = 30s (capped), with jitter should be 22.5-37.5
-        let delay5 = client.calculateReconnectionDelay(attempt: 5)
-        XCTAssertGreaterThanOrEqual(delay5, 22.5)
-        XCTAssertLessThanOrEqual(delay5, 37.5)
-
-        // Attempt 10: base = 30s (capped), with jitter should be 22.5-37.5
-        let delay10 = client.calculateReconnectionDelay(attempt: 10)
-        XCTAssertGreaterThanOrEqual(delay10, 22.5)
-        XCTAssertLessThanOrEqual(delay10, 37.5)
+        // Formula: base = min(2^attempt, cap), jitter = ±25%, never under 1s.
+        // The cap is 30s on iOS and 10s on the Mac (see maxReconnectionDelay).
+        #if os(macOS)
+        let cap: TimeInterval = 10.0
+        #else
+        let cap: TimeInterval = 30.0
+        #endif
+        for attempt in [0, 1, 2, 3, 4, 5, 10] {
+            let base = min(pow(2.0, Double(attempt)), cap)
+            let delay = client.calculateReconnectionDelay(attempt: attempt)
+            XCTAssertGreaterThanOrEqual(delay, max(1.0, base * 0.75), "attempt \(attempt)")
+            XCTAssertLessThanOrEqual(delay, base * 1.25, "attempt \(attempt)")
+        }
     }
 
     func testExponentialBackoffJitterDistribution() {

@@ -154,10 +154,10 @@ All in category `[VoiceCodeClient]` unless shown.
   - **Log:** `⚠️ [VoiceCodeClient] no pong in the 30s since the last keepalive ping (N interval(s) in
     a row, pings sent=…, pongs received=…)`. Written for the first three silent intervals and then
     every tenth. `🏓 … pong received again after N keepalive interval(s)` when it recovers.
-- **After 20 failed attempts the app stays offline until activated** [high]: no wake or
-  network-change trigger. Driving mode has its own retry and is not affected.
-  - **Log:** already there: `❌ [VoiceCodeClient] Max reconnection attempts (20) reached. Stopping.`
-    The line now says what will and will not bring it back, and the server address.
+- **~~After 20 failed attempts the app stays offline until activated~~** — FIXED 2026-11-30:
+  retries no longer stop (Mac interval capped at 10s), and waking from sleep retries at once.
+  - **Log:** `⚠️ [VoiceCodeClient] Still offline after 20 attempts; retrying every ~10s …` once per
+    outage; after that the routine per-attempt lines are written for one attempt in ten.
 - **A command started while already disconnected still hangs** [high]: only the socket-death case was fixed.
   - **Log:** `⚠️ [VoiceCodeClient] execute_command <id> started with no socket (…)`.
 - **A message sent with no socket is dropped silently** and still removes the session from the priority queue.
