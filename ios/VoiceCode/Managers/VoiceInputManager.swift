@@ -155,7 +155,39 @@ class VoiceInputManager: NSObject, ObservableObject {
     /// start (no usable input device) can be driven without audio hardware.
     var startCaptureEngineOverride: (() -> Bool)?
 
+    /// What building a capture engine produced. `engine` and `monitor` are kept even when the
+    /// engine failed to start, so a later `restartCapture()` can still tell a capture was tried.
+    struct CaptureBuild {
+        var engine: AVAudioEngine?
+        var monitor: AudioCaptureMonitor?
+        var started: Bool
+    }
+
+    #if os(macOS)
+    // MARK: Opening the microphone without freezing the app
+    //
+    // `AVAudioEngine.inputNode` asks the audio daemon about the input device and waits for
+    // the answer. Just after a Bluetooth headset changes mode the daemon can leave it waiting
+    // for half a minute, once for five minutes, and on the main thread that is a frozen app.
+    // So on the Mac the engine is built on a queue of its own while the main thread carries
+    // on, with a deadline: past it the recording is given up (the headset session returns to
+    // idle with the error cue, and the next tap tries again) and whatever the build finally
+    // produces is closed and thrown away.
+
+    /// How long the microphone gets to open before the recording is given up.
+    var captureStartTimeout: TimeInterval = 3.0
+
+    /// Test seam: stands in for building the engine, which runs off the main thread.
+    var buildCaptureEngineOverride: (() -> CaptureBuild)?
+
+    private let captureBuildQueue = DispatchQueue(label: "dev.910labs.VoiceInput.captureBuild", qos: .userInitiated)
+    private let captureStartLock = NSLock()
+    private var captureStartCounter = 0
+    private var liveCaptureStart: Int?
+    #endif
+
     func startRecording(onSessionReady: (() -> Void)? = nil) {
+        log("VoiceInput: startRecording")
         // Gate up FIRST — blocks any new speech (e.g. WebSocket-delivered
         // assistant messages auto-spoken by SessionSyncManager) from being
         // enqueued during the async window between here and audio session
@@ -249,6 +281,16 @@ class VoiceInputManager: NSObject, ObservableObject {
 
         recognitionRequest.shouldReportPartialResults = true
 
+        #if os(macOS)
+        if startCaptureEngineOverride == nil {
+            // The engine is built in the background (see beginCaptureStart). The recording
+            // gate stays raised meanwhile; beginCaptureStart's outcome lowers it on failure.
+            recordingStarted = true
+            beginCaptureStart(recognitionRequest: recognitionRequest)
+            return
+        }
+        #endif
+
         // Build the engine + diagnostic tap + capture monitor and start the input
         // route. Shared with restartCapture() so the F3 recovery path stands up an
         // identical capture.
@@ -260,7 +302,13 @@ class VoiceInputManager: NSObject, ObservableObject {
             DispatchQueue.main.async { [weak self] in self?.transcribedText = "" }
             return
         }
+        recordingStarted = true
+        finishStartingRecording(recognitionRequest: recognitionRequest)
+    }
 
+    /// The rest of starting a recording once the capture engine is running: start the
+    /// recognition task, then publish that recording is under way.
+    private func finishStartingRecording(recognitionRequest: SFSpeechAudioBufferRecognitionRequest) {
         // Start recognition task
         recognitionGeneration += 1
         let generation = recognitionGeneration
@@ -288,8 +336,7 @@ class VoiceInputManager: NSObject, ObservableObject {
         // No recognizer means no task and no callback to wait for.
         if recognitionTask == nil { recognitionSettled = true }
 
-        recordingStarted = true
-        log("VoiceInput: recording started — engine running, route=\(audioEngine?.inputNode.outputFormat(forBus: 0).sampleRate ?? 0)Hz")
+        log("VoiceInput: recording started — engine running")
         DispatchQueue.main.async {
             self.isRecording = true
             // Keep the gate consistent with isRecording: if stopRecording() ran
@@ -386,10 +433,23 @@ class VoiceInputManager: NSObject, ObservableObject {
             log("VoiceInput: cannot start capture — no recognition request")
             return false
         }
+        let build = buildCaptureEngine(recognitionRequest: recognitionRequest)
+        audioEngine = build.engine
+        captureMonitor = build.monitor
+        return build.started
+    }
 
+    /// Create, tap and start the engine. Touches no state of this object, so it can run off
+    /// the main thread: it can block on the audio hardware (see "Opening the microphone
+    /// without freezing the app").
+    private func buildCaptureEngine(recognitionRequest: SFSpeechAudioBufferRecognitionRequest) -> CaptureBuild {
+        // Each step below can block on the audio hardware, especially just after a Bluetooth
+        // route change. A freeze's log ends at the last of these it reached.
+        log("VoiceInput: creating the audio engine")
         let engine = AVAudioEngine()
-        audioEngine = engine
+        log("VoiceInput: audio engine created — opening the input node")
         let inputNode = engine.inputNode
+        log("VoiceInput: input node open — reading its format")
         let recordingFormat = inputNode.outputFormat(forBus: 0)
 
         log("VoiceInput: input device=\(currentInputDescription()) format=\(Int(recordingFormat.sampleRate))Hz/\(recordingFormat.channelCount)ch")
@@ -402,13 +462,11 @@ class VoiceInputManager: NSObject, ObservableObject {
         guard Self.isUsableCaptureFormat(sampleRate: recordingFormat.sampleRate,
                                          channelCount: recordingFormat.channelCount) else {
             log("❌ VoiceInput: input format is not usable (\(recordingFormat.sampleRate)Hz/\(recordingFormat.channelCount)ch) — not starting capture")
-            audioEngine = nil
-            return false
+            return CaptureBuild(engine: nil, monitor: nil, started: false)
         }
         let monitor = AudioCaptureMonitor(startTime: CFAbsoluteTimeGetCurrent()) { [weak self] in
             self?.handleCaptureProducedAudio()
         }
-        captureMonitor = monitor
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
             monitor.record(peak: VoiceInputManager.peakAmplitude(of: buffer),
@@ -420,12 +478,111 @@ class VoiceInputManager: NSObject, ObservableObject {
         engine.prepare()
         do {
             try engine.start()
-            return true
+            return CaptureBuild(engine: engine, monitor: monitor, started: true)
         } catch {
             log("Failed to start audio engine: \(error)")
-            return false
+            return CaptureBuild(engine: engine, monitor: monitor, started: false)
         }
     }
+
+    #if os(macOS)
+    /// Build the capture engine on `captureBuildQueue` and carry on from the main thread when
+    /// it is ready — or give the recording up if it is not ready in `captureStartTimeout`.
+    /// Called on the main thread with the recording gate raised.
+    private func beginCaptureStart(recognitionRequest: SFSpeechAudioBufferRecognitionRequest) {
+        let attempt = registerCaptureStart()
+        let timeout = captureStartTimeout
+        captureBuildQueue.async { [weak self] in
+            guard let self = self else { return }
+            // An attempt already given up (an earlier build was stuck, then this tap timed
+            // out while queued behind it) is not worth building.
+            guard self.isLiveCaptureStart(attempt) else {
+                self.log("VoiceInput: skipping a microphone start that was already given up")
+                return
+            }
+            let build = self.buildCaptureEngineOverride?()
+                ?? self.buildCaptureEngine(recognitionRequest: recognitionRequest)
+            DispatchQueue.main.async {
+                self.captureBuilt(build, attempt: attempt, recognitionRequest: recognitionRequest)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.captureStartTimedOut(attempt: attempt, after: timeout)
+        }
+    }
+
+    /// Main thread. The build finished: use it if its attempt is still wanted, else close it.
+    private func captureBuilt(_ build: CaptureBuild, attempt: Int,
+                              recognitionRequest: SFSpeechAudioBufferRecognitionRequest) {
+        guard concludeCaptureStart(attempt) else {
+            log("VoiceInput: the microphone opened after its recording was given up — closing it")
+            discardLate(build)
+            return
+        }
+        audioEngine = build.engine
+        captureMonitor = build.monitor
+        guard build.started else {
+            // Same as a synchronous start that returned false: nothing was recorded, and the
+            // previous text must not be handed to whoever finalizes this attempt.
+            transcribedText = ""
+            voiceOutputManager?.isRecordingActive = false
+            didRaiseRecordingGate = false
+            return
+        }
+        finishStartingRecording(recognitionRequest: recognitionRequest)
+    }
+
+    /// Main thread. The deadline passed: if the build is still outstanding, give the recording up.
+    private func captureStartTimedOut(attempt: Int, after timeout: TimeInterval) {
+        guard concludeCaptureStart(attempt) else { return }
+        log("❌ VoiceInput: the microphone did not open within \(timeout)s — giving this recording up (the audio system is slow to answer, often just after a Bluetooth headset changes mode)")
+        voiceOutputManager?.isRecordingActive = false
+        didRaiseRecordingGate = false
+        reportCaptureStartFailed("the audio system is not answering")
+    }
+
+    /// Stop whatever the late build made, off the main thread: closing it can block like
+    /// opening it did.
+    private func discardLate(_ build: CaptureBuild) {
+        guard let engine = build.engine else { return }
+        captureBuildQueue.async {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+    }
+
+    /// Abandon a start still waiting for its build (the recording was stopped meanwhile).
+    /// Safe from any thread.
+    private func cancelPendingCaptureStart() {
+        captureStartLock.lock()
+        liveCaptureStart = nil
+        captureStartLock.unlock()
+    }
+
+    private func registerCaptureStart() -> Int {
+        captureStartLock.lock()
+        defer { captureStartLock.unlock() }
+        captureStartCounter += 1
+        liveCaptureStart = captureStartCounter
+        return captureStartCounter
+    }
+
+    private func isLiveCaptureStart(_ attempt: Int) -> Bool {
+        captureStartLock.lock()
+        defer { captureStartLock.unlock() }
+        return liveCaptureStart == attempt
+    }
+
+    /// Whether `attempt` was still wanted; ends it either way, so exactly one of the build's
+    /// completion and the deadline acts on it.
+    private func concludeCaptureStart(_ attempt: Int) -> Bool {
+        captureStartLock.lock()
+        defer { captureStartLock.unlock() }
+        guard liveCaptureStart == attempt else { return false }
+        liveCaptureStart = nil
+        return true
+    }
+    #endif
 
     /// F3 recovery entry point: tear down the (dead) capture engine and stand up a
     /// fresh one mid-recording WITHOUT touching session state — `isRecording`, the
@@ -470,6 +627,11 @@ class VoiceInputManager: NSObject, ObservableObject {
     }
 
     func stopRecording() {
+        #if os(macOS)
+        // A recording stopped while its microphone is still opening must not start when the
+        // build finally returns.
+        cancelPendingCaptureStart()
+        #endif
         tearDownCapture()
 
         #if os(iOS)

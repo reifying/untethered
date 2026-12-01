@@ -36,6 +36,8 @@ struct VoiceCodeApp: App {
         // left changed, or (under test) remember them. See TestRunDefaultsGuard.
         TestRunDefaultsGuard.run()
         LogManager.shared.startPersisting()
+        // A frozen app leaves no crash report: log when the main thread stops answering, and where.
+        if !TestingEnvironment.isTestRun { MainThreadWatchdog.shared.start() }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                object: nil, queue: .main) { _ in
             LogManager.shared.markCleanExit()

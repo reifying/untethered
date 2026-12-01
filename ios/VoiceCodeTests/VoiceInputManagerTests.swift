@@ -595,4 +595,126 @@ final class VoiceInputManagerTests: XCTestCase {
         XCTAssertEqual(transcript, "", "a failed capture must report no text, not the previous recording's")
         XCTAssertFalse(manager.isRecording)
     }
+
+    #if os(macOS)
+    // MARK: - Opening the microphone must not freeze the app
+
+    /// Just after a Bluetooth headset changes mode the audio daemon can leave
+    /// AVAudioEngine.inputNode waiting for half a minute (once five minutes), and on the
+    /// main thread that froze the whole app. The engine is now built on another queue.
+
+    /// Make `manager` build its engine through `build`, on the background queue.
+    private func useBackgroundBuild(timeout: TimeInterval = 5, _ build: @escaping () -> VoiceInputManager.CaptureBuild) {
+        manager.authorizationStatus = .authorized
+        manager.captureStartTimeout = timeout
+        manager.buildCaptureEngineOverride = build
+    }
+
+    private func waitUntil(_ timeout: TimeInterval = 3, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        return condition()
+    }
+
+    /// A slow microphone does not hold the caller, and the recording starts when it is ready.
+    func testTheMainThreadIsNotHeldWhileTheMicrophoneOpens() {
+        let release = DispatchSemaphore(value: 0)
+        useBackgroundBuild { release.wait(); return .init(engine: nil, monitor: nil, started: true) }
+        let started = Date()
+
+        manager.startRecording()
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5, "startRecording must return while the engine is still being built")
+        XCTAssertFalse(manager.isRecording, "not recording until the engine is up")
+        XCTAssertTrue(manager.didRaiseRecordingGate, "speech stays suppressed while the microphone opens")
+
+        release.signal()
+        // The log, not isRecording: a test host without speech permission ends the recognizer
+        // at once, which would take isRecording back down before this looks.
+        XCTAssertTrue(waitUntil { LogManager.shared.getAllLogs().contains("recording started — engine running") },
+                      "the recording starts once the engine is built")
+    }
+
+    /// The freeze: the engine never comes back. The recording is given up at the deadline,
+    /// the owner is told so it can leave .recording, and no gate stays raised.
+    func testARecordingIsGivenUpWhenTheMicrophoneDoesNotOpenInTime() {
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        useBackgroundBuild(timeout: 0.2) { release.wait(); return .init(engine: nil, monitor: nil, started: true) }
+        manager.transcribedText = "the previous prompt"
+        let failed = expectation(description: "owner told the capture could not start")
+        var reason: String?
+        manager.onCaptureStartFailed = { why in
+            reason = why
+            failed.fulfill()
+        }
+        let started = Date()
+
+        manager.startRecording()
+        wait(for: [failed], timeout: 3.0)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0, "given up at the deadline, not when the build ends")
+        XCTAssertEqual(reason, "the audio system is not answering")
+        XCTAssertFalse(manager.isRecording)
+        XCTAssertFalse(manager.didRaiseRecordingGate, "a given-up recording must not leave speech suppressed")
+        XCTAssertEqual(manager.transcribedText, "", "the previous prompt must not be what the failed attempt reports")
+        XCTAssertTrue(LogManager.shared.getAllLogs().contains("the microphone did not open within"), "the log should say why")
+    }
+
+    /// The build finally returns after its recording was given up: it must not start anything.
+    func testAMicrophoneThatOpensAfterTheDeadlineIsDiscarded() {
+        let release = DispatchSemaphore(value: 0)
+        let monitor = AudioCaptureMonitor(startTime: CFAbsoluteTimeGetCurrent()) {}
+        useBackgroundBuild(timeout: 0.1) { release.wait(); return .init(engine: nil, monitor: monitor, started: true) }
+        let failed = expectation(description: "given up")
+        manager.onCaptureStartFailed = { _ in failed.fulfill() }
+
+        manager.startRecording()
+        wait(for: [failed], timeout: 3.0)
+        release.signal()
+
+        XCTAssertTrue(waitUntil { LogManager.shared.getAllLogs().contains("opened after its recording was given up") },
+                      "the late build should be noticed and closed")
+        XCTAssertFalse(manager.isRecording, "a late microphone must not start a recording nobody is waiting for")
+        XCTAssertNil(manager.captureMonitor, "a late microphone must not be adopted")
+    }
+
+    /// Stopping while the microphone is still opening cancels that start: no recording
+    /// appears when the build returns, and the deadline does not report a failure either.
+    func testStoppingWhileTheMicrophoneOpensCancelsTheStart() {
+        let release = DispatchSemaphore(value: 0)
+        useBackgroundBuild(timeout: 0.3) { release.wait(); return .init(engine: nil, monitor: nil, started: true) }
+        var failures = 0
+        manager.onCaptureStartFailed = { _ in failures += 1 }
+
+        manager.startRecording()
+        manager.stopRecording()
+        release.signal()
+        // Past the deadline and past the build.
+        let past = Date().addingTimeInterval(0.8)
+        while Date() < past { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+
+        XCTAssertFalse(manager.isRecording)
+        XCTAssertEqual(failures, 0, "a stopped recording is not a failed one")
+    }
+
+    /// A build that finishes in time but whose engine did not start is the old "capture did
+    /// not start": no failure callback, previous text cleared, gate lowered.
+    func testAnEngineThatFailsToStartLeavesNoRecordingAndNoGate() {
+        useBackgroundBuild { .init(engine: nil, monitor: nil, started: false) }
+        manager.transcribedText = "the previous prompt"
+        var failures = 0
+        manager.onCaptureStartFailed = { _ in failures += 1 }
+
+        manager.startRecording()
+
+        XCTAssertTrue(waitUntil { !manager.didRaiseRecordingGate }, "the gate must come down")
+        XCTAssertEqual(manager.transcribedText, "")
+        XCTAssertFalse(manager.isRecording)
+        XCTAssertEqual(failures, 0)
+    }
+    #endif
 }
