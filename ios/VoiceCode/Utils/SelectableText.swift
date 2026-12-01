@@ -17,6 +17,9 @@ struct SelectableText: View {
     /// Make web links in `text` tappable (see `LinkDetector`). Off by default:
     /// detection is wasted work on large non-message text such as debug logs.
     var detectsLinks: Bool = false
+    /// Show `text` as rendered Markdown (headings, lists, code, tables). Links in it are
+    /// clickable whatever `detectsLinks` says.
+    var rendersMarkdown: Bool = false
 
     var body: some View {
         #if os(iOS)
@@ -25,7 +28,8 @@ struct SelectableText: View {
             isMonospaced: isMonospaced,
             fontSize: fontSize,
             textColor: textColor,
-            detectsLinks: detectsLinks
+            detectsLinks: detectsLinks,
+            rendersMarkdown: rendersMarkdown
         )
         #elseif os(macOS)
         SelectableTextView_macOS(
@@ -33,7 +37,8 @@ struct SelectableText: View {
             isMonospaced: isMonospaced,
             fontSize: fontSize,
             textColor: textColor,
-            detectsLinks: detectsLinks
+            detectsLinks: detectsLinks,
+            rendersMarkdown: rendersMarkdown
         )
         #endif
     }
@@ -44,6 +49,34 @@ struct SelectableText: View {
 /// update for unrelated state changes (e.g. the Read Aloud button flipping).
 final class SelectableTextCoordinator {
     var appliedContent: NSAttributedString?
+    /// The source and mode `appliedContent` was built from, so an update with the same
+    /// text does not render the Markdown again.
+    var appliedKey: SelectableTextContent.Key?
+}
+
+/// What a selectable text view shows for a given text and mode. Kept out of the views
+/// so it can be tested.
+enum SelectableTextContent {
+    struct Key: Equatable {
+        let text: String
+        let rendersMarkdown: Bool
+        let detectsLinks: Bool
+        let fontSize: CGFloat
+        let isMonospaced: Bool
+        let color: MarkdownColor
+    }
+
+    /// The attributed content for `key`, or nil when the view should show plain text
+    /// (no links, no Markdown).
+    static func make(_ key: Key, font: MarkdownFont, color: MarkdownColor) -> NSAttributedString? {
+        if key.rendersMarkdown {
+            return MarkdownRenderer.render(key.text, style: .standard(baseSize: font.pointSize, textColor: color))
+        }
+        if key.detectsLinks {
+            return LinkDetector.attributedText(key.text, attributes: [.font: font, .foregroundColor: color])
+        }
+        return nil
+    }
 }
 
 #if os(iOS)
@@ -74,6 +107,7 @@ struct SelectableTextView_iOS: UIViewRepresentable {
     let fontSize: CGFloat?
     let textColor: Color?
     let detectsLinks: Bool
+    let rendersMarkdown: Bool
 
     func makeCoordinator() -> SelectableTextCoordinator { SelectableTextCoordinator() }
 
@@ -97,16 +131,24 @@ struct SelectableTextView_iOS: UIViewRepresentable {
     }
 
     func updateUIView(_ textView: UITextView, context: Context) {
-        if detectsLinks {
+        let key = SelectableTextContent.Key(text: text, rendersMarkdown: rendersMarkdown, detectsLinks: detectsLinks,
+                                            fontSize: uiFont.pointSize, isMonospaced: isMonospaced, color: uiColor)
+        if context.coordinator.appliedKey == key, context.coordinator.appliedContent != nil {
+            // Same text and mode: keep the user's selection.
+        } else if let content = SelectableTextContent.make(key, font: uiFont, color: uiColor) {
             // A non-editable, selectable UITextView opens `.link` runs on tap.
-            let content = LinkDetector.attributedText(text, attributes: [.font: uiFont, .foregroundColor: uiColor])
             if context.coordinator.appliedContent != content {
                 textView.attributedText = content
                 context.coordinator.appliedContent = content
             }
+            context.coordinator.appliedKey = key
         } else {
-            if textView.text != text {
-                textView.text = text
+            // Coming back from attributed content: drop its paragraph styles and links too.
+            let hadAttributedContent = context.coordinator.appliedContent != nil
+            context.coordinator.appliedContent = nil
+            context.coordinator.appliedKey = nil
+            if hadAttributedContent || textView.text != text {
+                textView.attributedText = NSAttributedString(string: text)
             }
             textView.font = uiFont
             textView.textColor = uiColor
@@ -159,6 +201,7 @@ struct SelectableTextView_macOS: NSViewRepresentable {
     let fontSize: CGFloat?
     let textColor: Color?
     let detectsLinks: Bool
+    let rendersMarkdown: Bool
 
     func makeCoordinator() -> SelectableTextCoordinator { SelectableTextCoordinator() }
 
@@ -185,16 +228,24 @@ struct SelectableTextView_macOS: NSViewRepresentable {
     }
 
     func updateNSView(_ textView: NSTextView, context: Context) {
-        if detectsLinks {
+        let key = SelectableTextContent.Key(text: text, rendersMarkdown: rendersMarkdown, detectsLinks: detectsLinks,
+                                            fontSize: nsFont.pointSize, isMonospaced: isMonospaced, color: nsColor)
+        if context.coordinator.appliedKey == key, context.coordinator.appliedContent != nil {
+            // Same text and mode: keep the user's selection.
+        } else if let content = SelectableTextContent.make(key, font: nsFont, color: nsColor) {
             // A non-editable, selectable NSTextView opens `.link` runs on click.
-            let content = LinkDetector.attributedText(text, attributes: [.font: nsFont, .foregroundColor: nsColor])
             if context.coordinator.appliedContent != content {
                 textView.textStorage?.setAttributedString(content)
                 context.coordinator.appliedContent = content
             }
+            context.coordinator.appliedKey = key
         } else {
-            if textView.string != text {
-                textView.string = text
+            // Coming back from attributed content: drop its paragraph styles and links too.
+            let hadAttributedContent = context.coordinator.appliedContent != nil
+            context.coordinator.appliedContent = nil
+            context.coordinator.appliedKey = nil
+            if hadAttributedContent || textView.string != text {
+                textView.textStorage?.setAttributedString(NSAttributedString(string: text))
             }
             textView.font = nsFont
             textView.textColor = nsColor

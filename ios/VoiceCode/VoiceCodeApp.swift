@@ -212,6 +212,21 @@ struct VoiceCodeApp: App {
         #endif
 
         #if os(macOS)
+        // "View Full" on a message opens it here, one window per message.
+        WindowGroup("Full Message", id: FullMessageWindow.id, for: FullMessageWindowValue.self) { $value in
+            if let value {
+                FullMessageWindowContent(value: value)
+                    .environment(\.managedObjectContext, persistenceController.container.viewContext)
+                    .environmentObject(client)
+                    .environmentObject(voiceOutput)
+            }
+        }
+        .defaultSize(FullMessageWindow.defaultSize)
+        // A message window is a quick look, not part of the workspace: don't bring them
+        // all back at the next launch, and don't add a File > New item for them.
+        .restorationBehavior(.disabled)
+        .commandsRemoved()
+
         Settings {
             MacSettingsView()
                 .environmentObject(settings)

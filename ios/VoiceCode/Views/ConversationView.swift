@@ -50,6 +50,9 @@ struct ConversationView: View {
     @ObservedObject var settings: AppSettings
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @EnvironmentObject var draftManager: DraftManager
     #if os(macOS)
     // macOS: the on-screen mic button shares the headset's session reducer; this view
@@ -217,7 +220,13 @@ struct ConversationView: View {
                                     voiceOutput: voiceOutput,
                                     onInferName: handleInferName,
                                     onViewFull: { snapshot in
+                                        #if os(macOS)
+                                        // Its own window (see FullMessageWindow), not a sheet.
+                                        openWindow(id: FullMessageWindow.id,
+                                                   value: FullMessageWindowValue(snapshot: snapshot))
+                                        #else
                                         fullMessageSnapshot = snapshot
+                                        #endif
                                     }
                                 )
                                 .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -1675,6 +1684,8 @@ struct MessageDetailView: View {
     let onInferName: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var showCopiedConfirmation = false
+    /// Show the raw Markdown instead of the rendered message (Mac only; Copy always copies the raw text).
+    @State private var showsMarkdownSource = false
 
     /// Live message lookup — keyed on the snapshot's CoreData message UUID.
     /// Streaming messages update live; once confirmed the server stops updating
@@ -1708,8 +1719,15 @@ struct MessageDetailView: View {
     private var messageDetailContent: some View {
         VStack(spacing: 0) {
             ScrollView {
+                #if os(macOS)
+                SelectableText(text: currentText, fontSize: 14, detectsLinks: true,
+                               rendersMarkdown: !showsMarkdownSource)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                #else
                 SelectableText(text: currentText, detectsLinks: true)
                     .padding()
+                #endif
             }
 
             Divider()
@@ -1781,10 +1799,49 @@ struct MessageDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
+            #if os(macOS)
+            ToolbarItem(placement: .automatic) {
+                Picker("Display", selection: $showsMarkdownSource) {
+                    Text("Formatted").tag(false)
+                    Text("Markdown").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .help("Show the message formatted, or as the Markdown it was written in")
+            }
+            #endif
             ToolbarBuilder.doneButton { dismiss() }
         }
     }
 }
+
+#if os(macOS)
+/// The Mac shows a full message in its own window rather than a sheet: a window can be
+/// resized freely, is not limited to the size of the conversation window, and can sit
+/// beside it while the conversation goes on.
+enum FullMessageWindow {
+    static let id = "full-message"
+    static let defaultSize = CGSize(width: 760, height: 720)
+}
+
+/// Content of a full-message window: the same view the sheet shows, with Infer Name
+/// sent straight to the backend because there is no conversation view behind it.
+struct FullMessageWindowContent: View {
+    let value: FullMessageWindowValue
+    @EnvironmentObject private var client: VoiceCodeClient
+    @EnvironmentObject private var voiceOutput: VoiceOutputManager
+
+    var body: some View {
+        MessageDetailView(
+            snapshot: value.snapshot,
+            voiceOutput: voiceOutput,
+            onInferName: { text in
+                client.requestInferredName(sessionId: value.snapshot.sessionId.uuidString.lowercased(),
+                                           messageText: text)
+            }
+        )
+    }
+}
+#endif
 
 // MARK: - Rename Session View
 
