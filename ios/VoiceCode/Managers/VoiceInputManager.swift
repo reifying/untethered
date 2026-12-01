@@ -87,6 +87,29 @@ class VoiceInputManager: NSObject, ObservableObject {
     private var stopArrivedWhileStartWaiting = false
     private var configurationObserver: NSObjectProtocol?
 
+    // MARK: Second recognizer (see FinalTranscriber)
+
+    /// Re-reads each finished recording; its text replaces Apple's when it has one. Set on the
+    /// Mac to the on-device model; nil means Apple's text is sent as it always was.
+    var finalTranscriber: FinalTranscriber?
+    /// Terms learned from the sessions, given to both recognizers.
+    var vocabularyProvider: () -> [String] = { SpeechVocabularyStore.shared.terms }
+    /// Extra time `awaitFinalTranscription` allows while the second recognizer is working.
+    static let finalTranscriberAllowance: TimeInterval = 3.0
+    /// Audio of the current recording, kept for the second recognizer.
+    private var sampleCollector: AudioSampleCollector?
+    /// The second recognizer's work on one recording.
+    private struct FinalTranscriberJob {
+        let generation: Int
+        /// Apple's recognizer has finished; settle as soon as this job does.
+        var settleWhenDone = false
+        /// Done, with or without text.
+        var finished = false
+        /// Its text, once it had one. Apple's later results no longer replace it.
+        var text: String?
+    }
+    private var finalTranscriberJob: FinalTranscriberJob?
+
     #if os(iOS)
     /// When this returns true, the recording audio session adds `.allowBluetoothHFP`
     /// (the HFP/SCO profile), engaging a Bluetooth headset's mic for input instead
@@ -127,6 +150,9 @@ class VoiceInputManager: NSObject, ObservableObject {
         super.init()
         speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
         authorizationStatus = SFSpeechRecognizer.authorizationStatus()
+        #if os(macOS) && canImport(FluidAudio)
+        finalTranscriber = OnDeviceSpeechRecognizer.shared
+        #endif
     }
 
     private func log(_ message: String) {
@@ -297,6 +323,12 @@ class VoiceInputManager: NSObject, ObservableObject {
         }
 
         recognitionRequest.shouldReportPartialResults = true
+        // The learned vocabulary, so Apple's recognizer expects the project and tool names.
+        let vocabulary = vocabularyProvider()
+        recognitionRequest.contextualStrings = Array(vocabulary.prefix(SpeechVocabularyStore.maxAppleTerms))
+        // Keep the audio for the second recognizer when it is selected and loaded.
+        sampleCollector = finalTranscriber?.isReadyToTranscribe == true ? AudioSampleCollector() : nil
+        log("VoiceInput: recognizing with \(min(vocabulary.count, SpeechVocabularyStore.maxAppleTerms)) learned terms\(sampleCollector != nil ? ", on-device model re-reads the recording" : "")")
 
         #if os(macOS)
         if startCaptureEngineOverride == nil {
@@ -330,6 +362,7 @@ class VoiceInputManager: NSObject, ObservableObject {
         recognitionGeneration += 1
         let generation = recognitionGeneration
         recognitionSettled = false
+        finalTranscriberJob = nil
         recognitionTask = speechRecognizer?.recognitionTask(with: recognitionRequest) { [weak self] result, error in
             guard let self = self else { return }
 
@@ -381,8 +414,65 @@ class VoiceInputManager: NSObject, ObservableObject {
             }
             return
         }
-        if let transcription { transcribedText = transcription }
-        if settles { settleRecognition() }
+        // Once the second recognizer has its text, Apple's later results don't replace it.
+        let secondRecognizerSpoke = finalTranscriberJob?.generation == generation && finalTranscriberJob?.text != nil
+        if let transcription, !secondRecognizerSpoke { transcribedText = transcription }
+        guard settles else { return }
+        if var job = finalTranscriberJob, job.generation == generation, !job.finished {
+            // Wait for the second recognizer before handing the transcript out.
+            job.settleWhenDone = true
+            finalTranscriberJob = job
+            return
+        }
+        settleRecognition()
+    }
+
+    /// Start the second recognizer on the recording that just stopped. Main queue; does
+    /// nothing when it is not in use or already started for this recording.
+    private func startFinalTranscriberIfNeeded() {
+        guard let collector = sampleCollector else { return }
+        sampleCollector = nil
+        guard let transcriber = finalTranscriber, let audio = collector.drain() else { return }
+        let generation = recognitionGeneration
+        finalTranscriberJob = FinalTranscriberJob(generation: generation)
+        let vocabulary = vocabularyProvider()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = await transcriber.transcribe(samples: audio.samples, sampleRate: audio.sampleRate,
+                                                      vocabulary: vocabulary)
+            DispatchQueue.main.async {
+                self?.finishFinalTranscriber(generation: generation, result: result,
+                                             audioSeconds: Double(audio.samples.count) / audio.sampleRate)
+            }
+        }
+    }
+
+    /// The second recognizer finished. Main queue. Internal so tests can drive it.
+    func finishFinalTranscriber(generation: Int, result: FinalTranscript?, audioSeconds: Double) {
+        guard var job = finalTranscriberJob, job.generation == generation, generation == recognitionGeneration else {
+            log("VoiceInput: on-device transcript for recording #\(generation) arrived after recording #\(recognitionGeneration) began — dropped")
+            return
+        }
+        let appleText = transcribedText
+        job.finished = true
+        if let result, !result.text.isEmpty {
+            job.text = result.text
+            transcribedText = result.text
+            let boosted = result.boostedTerms.isEmpty ? "" : ", boosted: \(result.boostedTerms.joined(separator: ", "))"
+            log("🎙️ VoiceInput: on-device model read \(String(format: "%.1f", audioSeconds))s in \(String(format: "%.2f", result.seconds))s\(boosted)\n  Apple:     '\(appleText)'\n  on-device: '\(result.text)'")
+        } else {
+            log("VoiceInput: on-device model had no text for \(String(format: "%.1f", audioSeconds))s of audio — sending Apple's ('\(appleText)')")
+        }
+        finalTranscriberJob = job
+        if job.settleWhenDone { settleRecognition() }
+    }
+
+    /// Test seam: hand the second recognizer a recording's audio as if the tap had captured it.
+    func seedFinalTranscriberAudioForTesting(samples: [Float], sampleRate: Double) {
+        let collector = AudioSampleCollector()
+        samples.withUnsafeBufferPointer { buffer in
+            if let base = buffer.baseAddress { collector.append(base, count: buffer.count, sampleRate: sampleRate) }
+        }
+        sampleCollector = collector
     }
 
     private func settleRecognition() {
@@ -425,6 +515,9 @@ class VoiceInputManager: NSObject, ObservableObject {
                 completion(text)
             }
             self.transcriptWaiters.append(finish)
+            // The second recognizer runs after the audio ends; give it time before settling for Apple's text.
+            let pendingJob = self.finalTranscriberJob.map { !$0.finished } ?? false
+            let timeout = timeout + (pendingJob || self.sampleCollector != nil ? Self.finalTranscriberAllowance : 0)
             DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 guard let self = self, !done else { return }
                 self.log("VoiceInput: no final transcript within \(timeout)s — using the text so far (length=\(self.transcribedText.count))")
@@ -459,7 +552,7 @@ class VoiceInputManager: NSObject, ObservableObject {
             log("VoiceInput: cannot start capture — no recognition request")
             return false
         }
-        let build = buildCaptureEngine(recognitionRequest: recognitionRequest)
+        let build = buildCaptureEngine(recognitionRequest: recognitionRequest, collector: sampleCollector)
         audioEngine = build.engine
         captureMonitor = build.monitor
         if let engine = build.engine { observeConfigurationChanges(of: engine) }
@@ -469,7 +562,8 @@ class VoiceInputManager: NSObject, ObservableObject {
     /// Create, tap and start the engine. Touches no state of this object, so it can run off
     /// the main thread: it can block on the audio hardware (see "Opening the microphone
     /// without freezing the app").
-    private func buildCaptureEngine(recognitionRequest: SFSpeechAudioBufferRecognitionRequest) -> CaptureBuild {
+    private func buildCaptureEngine(recognitionRequest: SFSpeechAudioBufferRecognitionRequest,
+                                    collector: AudioSampleCollector?) -> CaptureBuild {
         // Each step below can block on the audio hardware, especially just after a Bluetooth
         // route change. A freeze's log ends at the last of these it reached.
         log("VoiceInput: creating the audio engine")
@@ -500,6 +594,9 @@ class VoiceInputManager: NSObject, ObservableObject {
                            frames: Int(buffer.frameLength),
                            at: CFAbsoluteTimeGetCurrent())
             recognitionRequest.append(buffer)
+            if let collector, let channel = buffer.floatChannelData?[0] {
+                collector.append(channel, count: Int(buffer.frameLength), sampleRate: buffer.format.sampleRate)
+            }
         }
 
         engine.prepare()
@@ -519,6 +616,8 @@ class VoiceInputManager: NSObject, ObservableObject {
     private func beginCaptureStart(recognitionRequest: SFSpeechAudioBufferRecognitionRequest) {
         let attempt = registerCaptureStart()
         let timeout = captureStartTimeout
+        // Read on the main thread; the build runs on its own queue.
+        let collector = sampleCollector
         captureBuildQueue.async { [weak self] in
             guard let self = self else { return }
             // An attempt already given up (an earlier build was stuck, then this tap timed
@@ -528,7 +627,7 @@ class VoiceInputManager: NSObject, ObservableObject {
                 return
             }
             let build = self.buildCaptureEngineOverride?()
-                ?? self.buildCaptureEngine(recognitionRequest: recognitionRequest)
+                ?? self.buildCaptureEngine(recognitionRequest: recognitionRequest, collector: collector)
             DispatchQueue.main.async {
                 self.captureBuilt(build, attempt: attempt, recognitionRequest: recognitionRequest)
             }
@@ -685,6 +784,7 @@ class VoiceInputManager: NSObject, ObservableObject {
         cancelPendingCaptureStart()
         #endif
         tearDownCapture()
+        startFinalTranscriberIfNeeded()
 
         #if os(iOS)
         // Do NOT deactivate the audio session here. HeadsetRemoteCommandManager re-asserts

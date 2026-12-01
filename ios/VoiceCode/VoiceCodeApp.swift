@@ -46,6 +46,16 @@ struct VoiceCodeApp: App {
         // Load (or, on Wi-Fi, first download) the Kokoro voice. Apple's voice reads until it's ready.
         KokoroSpeechEngine.shared.start()
         #endif
+        #if os(macOS) && canImport(FluidAudio)
+        // Load the on-device recognizer if Settings chose it.
+        OnDeviceSpeechRecognizer.shared.start()
+        #endif
+        if !TestingEnvironment.isTestRun {
+            // Learn the vocabulary from the sessions when the list is old, once launch has settled.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                SpeechVocabularyStore.shared.refreshIfStale()
+            }
+        }
         let voiceClient = VoiceCodeClient(
             serverURL: settings.fullServerURL,
             voiceOutputManager: voiceManager,

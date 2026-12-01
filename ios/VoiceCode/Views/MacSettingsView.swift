@@ -283,6 +283,9 @@ struct VoiceSettingsTab: View {
             #if canImport(FluidAudio)
             NeuralVoiceSettingsSection(voiceOutputManager: voiceOutput)
             #endif
+            #if canImport(FluidAudio)
+            SpeechRecognitionSettingsSection()
+            #endif
 
             Section("Voice Selection") {
                 Picker("Voice", selection: $settings.selectedVoiceIdentifier) {
