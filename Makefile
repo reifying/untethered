@@ -13,7 +13,7 @@ WRAP := ./scripts/wrap-command
 .PHONY: help test test-verbose test-quiet test-class test-method test-ui test-ui-crash test-ui-autoscroll build clean setup-simulator deploy-device deploy-iphone15 deploy-iphone14 deploy-device-old generate-project show-destinations check-sdk xcode-add-files list-simulators
 .PHONY: backend-test backend-test-manual-startup backend-test-manual-protocol backend-test-manual-watcher-new backend-test-manual-prompt-new backend-test-manual-prompt-resume backend-test-manual-broadcast backend-test-manual-errors backend-test-manual-real-data backend-test-manual-resources backend-test-manual-free backend-test-manual-all backend-clean backend-run backend-stop backend-stop-all backend-restart backend-nrepl backend-nrepl-stop recipe-sync tmux-clean
 .PHONY: bump-build bump-build-simple archive export-ipa upload-testflight deploy-testflight
-.PHONY: build-mac test-mac test-mac-class test-mac-method test-mac-ui test-mac-ui-settings run-mac mac-sign-check clean-mac list-schemes
+.PHONY: build-mac test-mac test-mac-class test-mac-method test-mac-ui test-mac-ui-settings run-mac run-mac-only mac-sign-check clean-mac list-schemes
 .PHONY: release-mac release-mac-build release-mac-notarize release-mac-package
 .PHONY: rn-deps rn-watch rn-test rn-test-watch rn-release rn-repl rn-clean
 
@@ -42,6 +42,7 @@ help:
 	@echo "macOS targets:"
 	@echo "  build-mac         - Build the macOS project"
 	@echo "  run-mac           - Build and run the macOS app"
+	@echo "  run-mac-only      - Run the already-built macOS app (no rebuild)"
 	@echo "  mac-sign-check    - Show whether the built macOS app has a stable signature (permissions survive rebuilds)"
 	@echo "  test-mac          - Run macOS unit tests"
 	@echo "  test-mac-ui       - Run macOS UI tests"
@@ -486,6 +487,11 @@ test-mac-ui-settings: generate-project
 # Run the macOS app
 run-mac: generate-project
 	$(WRAP) bash -c "cd $(IOS_DIR) && xcodebuild build -scheme VoiceCodeMac -destination 'platform=macOS' -derivedDataPath build $(MAC_SIGN_ARGS)"
+	@open $(MAC_APP)
+
+# Run the already-built macOS app without rebuilding
+run-mac-only:
+	@test -d $(MAC_APP) || { echo "No built app at $(MAC_APP) - run: make run-mac"; exit 1; }
 	@open $(MAC_APP)
 
 # Show how the built macOS app is signed, and whether macOS will keep its permissions
