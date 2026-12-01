@@ -30,6 +30,7 @@ final class SpeechVocabularyStore: ObservableObject {
     private let defaults: UserDefaults
     private static let termsKey = "speechVocabularyTerms"
     private static let updatedKey = "speechVocabularyUpdatedAt"
+    private static let rulesKey = "speechVocabularyRulesVersion"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -42,7 +43,8 @@ final class SpeechVocabularyStore: ObservableObject {
 
     /// Learn again if the list is missing or old. Call at launch.
     func refreshIfStale(persistence: PersistenceController = .shared, now: Date = Date()) {
-        if let updatedAt, now.timeIntervalSince(updatedAt) < Self.staleAfter, !terms.isEmpty { return }
+        let sameRules = defaults.integer(forKey: Self.rulesKey) == SpeechVocabulary.rulesVersion
+        if sameRules, let updatedAt, now.timeIntervalSince(updatedAt) < Self.staleAfter, !terms.isEmpty { return }
         learn(persistence: persistence)
     }
 
@@ -61,8 +63,10 @@ final class SpeechVocabularyStore: ObservableObject {
             Self.everydayWordsInBatches(Array(candidates)) { everyday in
                 guard let self else { return }
                 DispatchQueue.global(qos: .utility).async {
+                    // The account name fills `ls -l` output and is never said.
+                    let ignored = everyday.union([NSUserName().lowercased()])
                     let learned = SpeechVocabulary.learn(from: samples, limit: Self.maxTerms,
-                                                         isEverydayWord: { everyday.contains($0) })
+                                                         isEverydayWord: { ignored.contains($0) })
                     let words = learned.map(\.text)
                     DispatchQueue.main.async {
                         self.store(words, at: Date())
@@ -81,6 +85,7 @@ final class SpeechVocabularyStore: ObservableObject {
         updatedAt = date
         defaults.set(words, forKey: Self.termsKey)
         defaults.set(date, forKey: Self.updatedKey)
+        defaults.set(SpeechVocabulary.rulesVersion, forKey: Self.rulesKey)
     }
 
     // MARK: - Reading the sessions
@@ -94,7 +99,7 @@ final class SpeechVocabularyStore: ObservableObject {
         do {
             for message in try context.fetch(messages) {
                 // Long replies are mostly code and logs; their start says what they are about.
-                let text = String(message.text.prefix(8000))
+                let text = SpeechVocabulary.prefix(message.text, limit: 8000)
                 let source: SpeechVocabulary.Source = message.role == "user" ? .prompt : .reply
                 samples.append(.init(text: text, source: source, group: message.sessionId.uuidString))
             }
@@ -104,9 +109,12 @@ final class SpeechVocabularyStore: ObservableObject {
         let sessions = NSFetchRequest<CDBackendSession>(entityName: "CDBackendSession")
         do {
             for session in try context.fetch(sessions) {
+                // The session's name is made from its first prompt, so it counts as a prompt; the
+                // folder is a name he chose.
+                let group = session.id.uuidString
+                samples.append(.init(text: session.backendName, source: .prompt, group: group))
                 let folder = (session.workingDirectory as NSString).lastPathComponent
-                samples.append(.init(text: session.backendName + " " + folder, source: .name,
-                                     group: session.id.uuidString))
+                samples.append(.init(text: folder, source: .name, group: group))
             }
         } catch {
             LogManager.shared.log("SpeechVocabulary: could not read sessions: \(error)", category: "SpeechVocabulary")

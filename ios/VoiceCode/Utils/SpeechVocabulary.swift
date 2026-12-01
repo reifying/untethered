@@ -9,6 +9,9 @@
 import Foundation
 
 enum SpeechVocabulary {
+    /// Bumped when the rules below change, so a list learned under the old rules is learned again.
+    static let rulesVersion = 4
+
     /// Where a piece of text came from, and how much a word found in it counts.
     enum Source: Equatable {
         /// An agent's reply: spells the jargon right.
@@ -84,10 +87,8 @@ enum SpeechVocabulary {
             let ownWords = sessions.values.contains { $0.weight > Source.reply.weight }
             guard sessions.count >= 2 || ownWords else { continue }
             let score = sessions.values.reduce(0) { $0 + min($1.count, perSessionCap) * $1.weight }
-            guard score >= minimumScore,
-                  let spelling = spellings[key]?.max(by: { a, b in
-                      a.value != b.value ? a.value < b.value : a.key > b.key
-                  })?.key else { continue }
+            guard score >= minimumScore, let seen = spellings[key],
+                  let spelling = preferredSpelling(seen) else { continue }
             terms.append(Term(text: spelling, score: score))
         }
         return terms
@@ -96,26 +97,58 @@ enum SpeechVocabulary {
             .map { $0 }
     }
 
+    /// The usual spelling, except that a capitalised one (McKesson, Clojure) wins over the
+    /// lowercase form that file and repository names give, when it is used at least a third as often.
+    static func preferredSpelling(_ counts: [String: Int]) -> String? {
+        let ranked = counts.sorted { a, b in a.value != b.value ? a.value > b.value : a.key < b.key }
+        guard let usual = ranked.first else { return nil }
+        if usual.key.contains(where: \.isUppercase) { return usual.key }
+        if let capitalised = ranked.first(where: { $0.key.contains(where: \.isUppercase) }),
+           capitalised.value * 3 >= usual.value {
+            return capitalised.key
+        }
+        return usual.key
+    }
+
     // MARK: - Words
 
     /// The words of `text` a person could say: identifiers split at dots, slashes, hyphens and
-    /// underscores (`VoiceInputManager.swift` gives `VoiceInputManager`), web addresses and
-    /// numbers dropped.
+    /// underscores (`VoiceInputManager.swift` gives `VoiceInputManager`). Left out: web addresses,
+    /// absolute paths (they repeat the user's folder names), ids and hashes, contractions, and a
+    /// word cut off by truncation ("mckesso..." in a session name made from a prompt's first
+    /// 60 characters).
     static func candidateWords(in text: String) -> [String] {
         var words: [String] = []
-        for token in text.split(whereSeparator: { $0.isWhitespace }) {
-            let token = String(token)
+        let tokens = text.split(whereSeparator: { $0.isWhitespace }).map {
+            // Quotes and brackets around a token (`/Users/me/x`, "(see ...)") are not part of it.
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: "`'\"“”‘’()[]{}<>*_,;:"))
+        }
+        func isEllipsis(_ token: String, atEnd: Bool) -> Bool {
+            atEnd ? (token.hasSuffix("...") || token.hasSuffix("…")) : (token.hasPrefix("...") || token.hasPrefix("…"))
+        }
+        for (position, token) in tokens.enumerated() {
             if token.contains("://") || token.hasPrefix("www.") { continue }
-            let parts = token.split(whereSeparator: { !($0.isLetter || $0.isNumber) })
-            for (index, part) in parts.enumerated() {
-                let word = String(part)
+            if token.hasPrefix("/") || token.hasPrefix("~/") { continue }
+            // Cut by truncation: "...", or the backend's "... [truncated ~N KB] ..." after a space.
+            let cutAtEnd = isEllipsis(token, atEnd: true)
+                || (position + 1 < tokens.count && isEllipsis(tokens[position + 1], atEnd: false))
+            let cutAtStart = isEllipsis(token, atEnd: false)
+                || (position > 0 && isEllipsis(tokens[position - 1], atEnd: true))
+            var parts = token.split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'" || $0 == "’") })
+                .map(String.init)
+            // An id or hash in any part (toolu_016tKEZhMgs6, 4c2de319) makes the whole token one.
+            if parts.contains(where: { $0.count > 6 && $0.contains(where: \.isNumber) }) { continue }
+            if cutAtEnd, !parts.isEmpty { parts.removeLast() }
+            if cutAtStart, !parts.isEmpty { parts.removeFirst() }
+            for (index, word) in parts.enumerated() {
+                if word.contains("'") || word.contains("’") { continue }
                 // A file extension is not something anyone says.
                 if index == parts.count - 1, parts.count > 1, token.contains("."),
                    commonExtensions.contains(word.lowercased()) { continue }
                 guard word.count >= 3, word.count <= 32,
                       word.contains(where: \.isLetter),
                       word.allSatisfy({ $0.isASCII }) else { continue }
-                // Mostly digits (hashes, ids) are not words.
+                // Mostly digits (numbers, versions) are not words.
                 let digits = word.filter(\.isNumber).count
                 guard digits * 2 < word.count else { continue }
                 words.append(word)
@@ -124,17 +157,40 @@ enum SpeechVocabulary {
         return words
     }
 
+    /// `text` cut to about `limit` characters at a space, so no word is cut in half.
+    static func prefix(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let head = text.prefix(limit)
+        guard let space = head.lastIndex(where: { $0.isWhitespace }) else { return "" }
+        return String(head[..<space])
+    }
+
     /// Worth teaching a recognizer: written as a name (`nREPL`, `SwiftUI`, `CIMS`), or not an
     /// everyday word (`tmux`, `clojure`, `worktree`).
     static func isDistinctive(_ word: String, isEverydayWord: (String) -> Bool) -> Bool {
         let lower = word.lowercased()
         if stopWords.contains(lower) { return false }
-        if hasInternalCapital(word) { return true }
+        if hasInternalCapital(word) {
+            // camelCase from code (getName, toString, assertTrue) is not said aloud; a short
+            // brand-style name (iOS, macOS, nREPL, iPhone) is.
+            if let first = word.first, first.isLowercase {
+                return word.count <= 6 || hasCapitalRun(word)
+            }
+            return true
+        }
         if word.count <= 6, word.allSatisfy({ $0.isUppercase || $0.isNumber }) {
             // An acronym, unless it is just an everyday word shouted (NOTE, DONE).
             return !isEverydayWord(lower)
         }
+        // Three lowercase letters are mostly fragments and abbreviations nobody says as a word.
+        guard word.count >= 4 else { return false }
         return !isEverydayWord(lower)
+    }
+
+    /// Two capitals in a row (nREPL, macOS).
+    static func hasCapitalRun(_ word: String) -> Bool {
+        let letters = Array(word)
+        return zip(letters, letters.dropFirst()).contains { $0.isUppercase && $1.isUppercase }
     }
 
     /// A capital after the first letter: camelCase, PascalCase with two humps, `iOS`, `nREPL`.

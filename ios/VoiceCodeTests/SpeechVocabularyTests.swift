@@ -39,6 +39,66 @@ final class SpeechVocabularyTests: XCTestCase {
                        ["see", "commit"])
     }
 
+    func testAWordCutOffByTruncationIsDropped() {
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "review the mckesso..."), ["review", "the"])
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "…kesson release"), ["release"])
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "fix workflo…"), ["fix"])
+    }
+
+    func testWordsAroundTheBackendsTruncationMarkerAreDropped() {
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "start of mcke\n\n... [truncated ~4 KB] ...\n\nsson end"),
+                       ["start", "end"], "the cut words and the marker's own word are dropped")
+    }
+
+    func testPathsInBackticksAreSkipped() {
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "see `/Users/travisbrown/code` and (~/code/x)"), ["see", "and"])
+    }
+
+    func testContractionsAreNotSplitIntoFragments() {
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "it doesn't and didn’t work"), ["and", "work"])
+    }
+
+    func testAbsolutePathsAndIdsAreSkipped() {
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "/Users/travisbrown/code ~/code/mono toolu_016tKEZhMgs6UfD4 BlueParrott"),
+                       ["BlueParrott"])
+    }
+
+    func testShortWordsWithDigitsSurvive() {
+        XCTAssertEqual(SpeechVocabulary.candidateWords(in: "JBoss8 on jb7"), ["JBoss8", "jb7"])
+    }
+
+    func testPrefixCutsAtASpace() {
+        XCTAssertEqual(SpeechVocabulary.prefix("alpha beta gamma", limit: 13), "alpha beta")
+        XCTAssertEqual(SpeechVocabulary.prefix("short", limit: 10), "short")
+    }
+
+    func testCodeCamelCaseIsNotDistinctiveButBrandNamesAre() {
+        for word in ["getName", "toString", "assertTrue", "otherDescription"] {
+            XCTAssertFalse(SpeechVocabulary.isDistinctive(word, isEverydayWord: isEveryday), word)
+        }
+        for word in ["iOS", "macOS", "nREPL", "iPhone", "HashMap", "WebSocket"] {
+            XCTAssertTrue(SpeechVocabulary.isDistinctive(word, isEverydayWord: isEveryday), word)
+        }
+    }
+
+    func testThreeLowercaseLettersAreNotLearned() {
+        XCTAssertFalse(SpeechVocabulary.isDistinctive("tes", isEverydayWord: isEveryday))
+        XCTAssertFalse(SpeechVocabulary.isDistinctive("mck", isEverydayWord: isEveryday))
+        XCTAssertTrue(SpeechVocabulary.isDistinctive("JVM", isEverydayWord: isEveryday))
+    }
+
+    func testNewRulesMakeAnOldListStale() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "SpeechVocabularyTests-\(UUID())"))
+        let store = SpeechVocabularyStore(defaults: defaults)
+        let now = Date()
+        store.store(["nREPL"], at: now.addingTimeInterval(-60))
+        defaults.set(SpeechVocabulary.rulesVersion - 1, forKey: "speechVocabularyRulesVersion")
+
+        store.refreshIfStale(persistence: PersistenceController(inMemory: true), now: now)
+
+        XCTAssertTrue(store.isLearning, "a list learned under older rules is learned again")
+    }
+
     func testDistinctiveWords() {
         XCTAssertTrue(SpeechVocabulary.isDistinctive("nREPL", isEverydayWord: isEveryday))
         XCTAssertTrue(SpeechVocabulary.isDistinctive("SwiftUI", isEverydayWord: isEveryday))
@@ -102,6 +162,13 @@ final class SpeechVocabularyTests: XCTestCase {
         XCTAssertEqual(learned, ["Clojure"])
     }
 
+    func testCapitalisedSpellingBeatsTheLowercaseFormOfPaths() {
+        XCTAssertEqual(SpeechVocabulary.preferredSpelling(["mckesson": 9, "McKesson": 3]), "McKesson")
+        XCTAssertEqual(SpeechVocabulary.preferredSpelling(["mckesson": 10, "McKesson": 3]), "mckesson",
+                       "a rare capitalised form does not win")
+        XCTAssertEqual(SpeechVocabulary.preferredSpelling(["tmux": 5]), "tmux")
+    }
+
     func testBestTermsComeFirstAndTheLimitHolds() {
         var samples: [SpeechVocabulary.Sample] = []
         for session in 0..<6 { samples.append(sample("Kokoro", .reply, "k\(session)")) }
@@ -142,7 +209,9 @@ final class SpeechVocabularyTests: XCTestCase {
 
         XCTAssertTrue(samples.contains { $0.source == .prompt && $0.text == "check the nREPL" })
         XCTAssertTrue(samples.contains { $0.source == .reply && $0.text == "The nREPL is running" })
-        XCTAssertTrue(samples.contains { $0.source == .name && $0.text == "Kokoro voice untethered" })
+        XCTAssertTrue(samples.contains { $0.source == .prompt && $0.text == "Kokoro voice" },
+                      "a session name is made from its first prompt")
+        XCTAssertTrue(samples.contains { $0.source == .name && $0.text == "untethered" })
         XCTAssertTrue(samples.allSatisfy { $0.group == session.id.uuidString })
     }
 
